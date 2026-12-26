@@ -1,0 +1,61 @@
+name: Build VK Music plugin
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+
+  package-windows:
+    name: Build & pack Windows .hamp
+    needs: check
+    runs-on: windows-latest
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: s
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: archhaze24/honeyamp
+          ref: 46ce5377fa3d7d0e5ed208b5585a786c37445ed4
+          path: honeyamp
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+      - name: Build native plugin executable
+        run: cargo build --release --target x86_64-pc-windows-msvc --bin honeyamp-vk-music
+      - name: Pack .hamp archive
+        run: cargo run --locked --manifest-path honeyamp/Cargo.toml -p honeyamp-plugins --example pack -- plugin.json target/x86_64-pc-windows-msvc/release/honeyamp-vk-music.exe dejid9.vk-music-0.1.0.hamp
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vk-music-windows-x86_64
+          path: dejid9.vk-music-0.1.0.hamp
+          if-no-files-found: error
