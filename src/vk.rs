@@ -24,6 +24,8 @@ pub enum VkError {
     AccessDenied,
     NotFound,
     Network,
+    NetworkStatus(u64),
+    NetworkCode(String),
     InvalidResponse,
     Api(i64),
 }
@@ -35,6 +37,9 @@ impl VkError {
             Some("network_disabled") => Self::NetworkDisabled,
             Some("credential_store_unavailable") => Self::CredentialStoreUnavailable,
             Some("quota_exceeded") => Self::QuotaExceeded,
+            Some(code) if !code.is_empty() && code.len() <= 48 && code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') => {
+                Self::NetworkCode(code.to_owned())
+            }
             _ => Self::Network,
         }
     }
@@ -94,6 +99,20 @@ impl VkError {
             Self::Network => lang
                 .text("Не удалось связаться с ВК. Проверьте сеть.", "Cannot reach VK. Check your network connection.")
                 .into(),
+            Self::NetworkStatus(status) => {
+                if lang.is_ru() {
+                    format!("Не удалось связаться с ВК (HTTP {status}).")
+                } else {
+                    format!("Cannot reach VK (HTTP {status}).")
+                }
+            }
+            Self::NetworkCode(code) => {
+                if lang.is_ru() {
+                    format!("Не удалось связаться с ВК ({code}).")
+                } else {
+                    format!("Cannot reach VK ({code}).")
+                }
+            }
             Self::InvalidResponse => lang
                 .text("Неожиданный ответ от API ВК.", "Unexpected response from VK API.")
                 .into(),
@@ -253,7 +272,8 @@ pub fn unwrap_http_reply(input: &Value) -> Result<Value, VkError> {
         Some(404) => return Err(VkError::NotFound),
         Some(429) => return Err(VkError::RateLimited(result["retry_after_seconds"].as_u64())),
         Some(200..=299) => (),
-        _ => return Err(VkError::Network),
+        Some(status) => return Err(VkError::NetworkStatus(status)),
+        None => return Err(VkError::Network),
     }
     let text = result["text"].as_str().ok_or(VkError::InvalidResponse)?;
     parse_vk_envelope(text)

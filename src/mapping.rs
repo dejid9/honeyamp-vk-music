@@ -2,38 +2,74 @@
 
 use crate::locale::{Lang, genre_name, tracks_count};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
-use std::sync::OnceLock;
 
-const MANIFEST_JSON: &str = include_str!("../plugin.json");
+/// Zero-allocation host allowlist mirroring `plugin.json`'s exact `network` rules.
+/// Avoids parsing the 23 KiB manifest inside every Wasm invocation (which exhausted wasmi's 10M base fuel).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HostAllowlist;
 
-#[derive(Clone, Debug)]
-pub struct HostAllowlist {
-    pub network: BTreeSet<String>,
+fn parse_range_u8(s: &str, min: u8, max: u8) -> bool {
+    if s.is_empty() || s.len() > 2 || s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    s.parse::<u8>().is_ok_and(|n| (min..=max).contains(&n))
+}
+
+fn strip_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    let len = s.len().checked_sub(suffix.len())?;
+    let (head, tail) = s.split_at(len);
+    tail.eq_ignore_ascii_case(suffix).then_some(head)
+}
+
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() < prefix.len() {
+        return None;
+    }
+    let (head, tail) = s.split_at(prefix.len());
+    head.eq_ignore_ascii_case(prefix).then_some(tail)
+}
+
+fn is_allowed_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("login.vk.ru")
+        || host.eq_ignore_ascii_case("web.api.vk.ru")
+        || host.eq_ignore_ascii_case("psv4.vkuseraudio.ru")
+        || host.eq_ignore_ascii_case("psv4.vkuseraudio.net")
+        || host.eq_ignore_ascii_case("pp.vkuserphoto.ru")
+        || host.eq_ignore_ascii_case("pp.userapi.com")
+    {
+        return true;
+    }
+    if let Some(mid) = strip_suffix_ci(host, "v4.vkuseraudio.ru") {
+        if let Some(num) = strip_prefix_ci(mid, "cs1-") {
+            return parse_range_u8(num, 1, 90);
+        }
+        if let Some(num) = strip_prefix_ci(mid, "cs9-") {
+            return parse_range_u8(num, 1, 24);
+        }
+        return false;
+    }
+    let img_prefix = strip_suffix_ci(host, ".vkuserphoto.ru").or_else(|| strip_suffix_ci(host, ".userapi.com"));
+    if let Some(sub) = img_prefix {
+        if let Some(num) = strip_prefix_ci(sub, "sun1-") {
+            return parse_range_u8(num, 1, 99);
+        }
+        if let Some(num) = strip_prefix_ci(sub, "sun6-") {
+            return parse_range_u8(num, 20, 23);
+        }
+        if let Some(num) = strip_prefix_ci(sub, "sun9-") {
+            return parse_range_u8(num, 1, 99);
+        }
+    }
+    false
 }
 
 impl HostAllowlist {
-    pub fn global() -> &'static Self {
-        static ALLOW: OnceLock<HostAllowlist> = OnceLock::new();
-        ALLOW.get_or_init(|| Self::from_manifest_json(MANIFEST_JSON))
-    }
-
-    pub fn from_manifest_json(text: &str) -> Self {
-        let mut network = BTreeSet::new();
-        if let Ok(value) = serde_json::from_str::<Value>(text)
-            && let Some(perms) = value["permissions"].as_array()
-        {
-            for perm in perms {
-                if let Some(host) = perm["network"].as_str() {
-                    network.insert(host.to_ascii_lowercase());
-                }
-            }
-        }
-        Self { network }
+    pub const fn global() -> &'static Self {
+        &HostAllowlist
     }
 
     pub fn allows_network(&self, host: &str) -> bool {
-        self.network.contains(&host.to_ascii_lowercase())
+        is_allowed_host(host)
     }
 }
 
@@ -299,20 +335,22 @@ pub fn valid_https_url(url: &str) -> bool {
         && url_host(url).is_some()
 }
 
+fn contains_ci(haystack: &str, needle: &[u8]) -> bool {
+    haystack.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+}
+
 pub fn is_placeholder_artwork(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    [
-        "audio_placeholder",
-        "music_placeholder",
-        "playlist_placeholder",
-        "audio_thumb_default",
-        "no_cover",
-        "/images/audio",
-        "camera_",
-        "deactivated_",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
+    const NEEDLES: &[&[u8]] = &[
+        b"audio_placeholder",
+        b"music_placeholder",
+        b"playlist_placeholder",
+        b"audio_thumb_default",
+        b"no_cover",
+        b"/images/audio",
+        b"camera_",
+        b"deactivated_",
+    ];
+    NEEDLES.iter().any(|needle| contains_ci(url, needle))
 }
 
 fn allowed_artwork_url(raw: &str, allow: &HostAllowlist) -> Option<String> {

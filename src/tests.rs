@@ -11,7 +11,7 @@ fn manifest_validates_against_honeyamp_050() {
     let raw = include_bytes!("../plugin.json");
     let manifest = Manifest::parse(raw).expect("plugin.json must validate against honeyamp fa63e63");
     assert_eq!(manifest.id, "dejid9.vk-music");
-    assert_eq!(manifest.version.to_string(), "0.3.1");
+    assert_eq!(manifest.version.to_string(), "0.3.2");
     assert_eq!(manifest.runtime, honeyamp_plugins::manifest::Runtime::Wasm);
     assert!(manifest.account.is_none());
     assert_eq!(manifest.provides["honeyamp.playback"].to_string(), "1.0.0");
@@ -28,6 +28,25 @@ fn manifest_validates_against_honeyamp_050() {
     assert!(manifest.settings.contains_key("playback-mode"));
     assert!(manifest.translations.contains_key("ru"));
     assert!(manifest.translations.contains_key("en"));
+
+    // Zero-allocation HostAllowlist must match every `network` entry in plugin.json identically.
+    let allow = HostAllowlist::global();
+    let net_hosts: Vec<String> = manifest
+        .permissions
+        .iter()
+        .filter_map(|p| match p {
+            honeyamp_plugins::Permission::Network(h) => Some(h.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(net_hosts.len() > 500);
+    for host in &net_hosts {
+        assert!(allow.allows_network(host), "missing host in zero-alloc allowlist: {host}");
+        assert!(allow.allows_network(&host.to_ascii_uppercase()), "case-insensitive check failed: {host}");
+    }
+    for bad in ["evil.example", "sun1-0.vkuserphoto.ru", "sun1-100.vkuserphoto.ru", "sun2-1.vkuserphoto.ru", "cs1-91v4.vkuseraudio.ru", "cs9-25v4.vkuseraudio.ru", "sun6-19.userapi.com"] {
+        assert!(!allow.allows_network(bad), "unexpected host allowed: {bad}");
+    }
 }
 
 #[test]

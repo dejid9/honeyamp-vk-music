@@ -1717,7 +1717,7 @@ fn resume_resolve(state: &Value, v: &Value, lang: Lang) -> Reply {
     };
     let caps = Caps::from_params(&state["caps"]);
     let allow = HostAllowlist::global();
-    let Some(raw) = resp.as_array().and_then(|arr| arr.first()) else {
+    let Some(raw) = vk_rows(&resp).first() else {
         return Ok(json!({"unavailable": true}));
     };
     if raw["content_restricted"].as_u64().is_some_and(|c| c > 0) {
