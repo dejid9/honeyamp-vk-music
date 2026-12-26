@@ -69,15 +69,11 @@ fn start_like(selection: &Value, add: bool, lang: Lang) -> Reply {
         let method = if add { "audio.add" } else { "audio.delete" };
         let spec = api_spec(method, params);
         let state = json!({
-            "op": "like_done",
-            "lang": lang_code(lang),
             "add": add,
             "update": update,
-            "invalidate_tracks": true,
-            "replay": spec,
-            "refreshed": false
+            "invalidate_tracks": true
         });
-        return replay_api_spec(&state["replay"], lang, state);
+        return call_vk_with_retry(spec, "like_done", state, lang);
     }
     if let Some(pl) = VkPlaylistId::parse_item_id(id_str) {
         // First read cached UID so we never accidentally delete the user's own playlist.
@@ -136,9 +132,9 @@ fn interface_call(v: &Value) -> Reply {
 fn call_vk_with_retry(spec: Value, next_op: &str, mut state: Value, lang: Lang) -> Reply {
     state["op"] = json!(next_op);
     state["lang"] = json!(lang_code(lang));
-    state["replay"] = spec;
+    state["replay"] = spec.clone();
     state["refreshed"] = json!(false);
-    replay_api_spec(&state["replay"], lang, state)
+    replay_api_spec(&spec, lang, state)
 }
 
 /// Handle `sign_in_required` or VK error 5 by removing the stale `access` token,
