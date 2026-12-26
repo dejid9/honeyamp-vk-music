@@ -28,7 +28,7 @@ fn manifest_validates_against_honeyamp() {
 #[test]
 fn describe_respects_locale_start_setting_and_flags() {
     let ru = describe(
-        &json!({"locale": "ru", "roles": true, "links": true, "release_separator": true}),
+        &json!({"locale": "ru", "roles": true, "links": true, "collection_query": true, "release_separator": true}),
         &json!({"start": "library-tracks"}),
     );
     assert_eq!(ru["name"], "ВК Музыка");
