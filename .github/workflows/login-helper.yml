@@ -1,0 +1,42 @@
+name: Build VK Login Helper (Windows)
+
+on:
+  push:
+    branches: [feat/wasm]
+    paths:
+      - "tools/vk-login-helper/**"
+      - ".github/workflows/login-helper.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-helper:
+    name: Build vk-login-helper.exe
+    runs-on: windows-latest
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: s
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/vk-login-helper
+      - run: cargo clippy --manifest-path tools/vk-login-helper/Cargo.toml --all-targets -- -D warnings
+      - run: cargo build --manifest-path tools/vk-login-helper/Cargo.toml --release --target x86_64-pc-windows-msvc --bin vk-login-helper
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vk-login-helper-windows-x86_64
+          path: tools/vk-login-helper/target/x86_64-pc-windows-msvc/release/vk-login-helper.exe
+          if-no-files-found: error
