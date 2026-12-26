@@ -11,10 +11,10 @@ fn manifest_validates_against_honeyamp_050() {
     let raw = include_bytes!("../plugin.json");
     let manifest = Manifest::parse(raw).expect("plugin.json must validate against honeyamp fa63e63");
     assert_eq!(manifest.id, "dejid9.vk-music");
-    assert_eq!(manifest.version.to_string(), "0.3.2");
+    assert_eq!(manifest.version.to_string(), "0.3.3");
     assert_eq!(manifest.runtime, honeyamp_plugins::manifest::Runtime::Wasm);
     assert!(manifest.account.is_none());
-    assert_eq!(manifest.provides["honeyamp.playback"].to_string(), "1.0.0");
+    assert_eq!(manifest.provides["honeyamp.playback"].to_string(), "1.2.0");
     assert!(manifest.permissions.contains(&honeyamp_plugins::Permission::WebRequest("login.vk.ru".into())));
     assert!(manifest.permissions.contains(&honeyamp_plugins::Permission::WebRequest("web.api.vk.ru".into())));
     assert!(manifest.permissions.contains(&honeyamp_plugins::Permission::Network("sun9-51.vkuserphoto.ru".into())));
@@ -106,7 +106,7 @@ fn secrets_status_drives_dynamic_optional_cookies_and_refresh() {
 #[test]
 fn resolve_probes_audio_and_reads_url_from_probe_result() {
     let url = "https://psv4.vkuseraudio.ru/s/v1/amp2/sample.mp3";
-    let state = json!({"op": "resolve_done", "caps": {"locale": "ru", "stream_details": true}, "playback_auto": true, "cookie_keys": ["remixsid"]});
+    let state = json!({"op": "resolve_done", "caps": {"locale": "ru", "stream_details": true}, "sequential": false, "cookie_keys": ["remixsid"]});
     let track_resp = json!([{"owner_id": 1, "id": 2, "title": "Test", "duration": 180, "url": url}]);
     let probe = handle(Request {
         method: "resume".into(),
@@ -124,13 +124,20 @@ fn resolve_probes_audio_and_reads_url_from_probe_result() {
     assert_eq!(seekable["stream"]["url"], url);
     assert!(seekable["stream"].get("sequential").is_none());
 
-    let linear = handle(Request {
+    let non_seekable = handle(Request {
         method: "resume".into(),
         params: json!({"state": probe["$call"]["state"], "result": {"url": url, "seekable": false}}),
+    });
+    assert!(non_seekable.is_err());
+
+    let seq_state = json!({"op": "resolve_done", "caps": {"locale": "ru", "stream_details": true}, "sequential": true, "cookie_keys": ["remixsid"]});
+    let seq_out = handle(Request {
+        method: "resume".into(),
+        params: json!({"state": seq_state, "result": {"status": 200, "text": json!({"response": track_resp}).to_string()}}),
     })
     .unwrap();
-    assert_eq!(linear["stream"]["url"], url);
-    assert_eq!(linear["stream"]["sequential"], true);
+    assert_eq!(seq_out["stream"]["url"], url);
+    assert_eq!(seq_out["stream"]["sequential"], true);
 }
 
 #[test]
@@ -144,16 +151,15 @@ fn matches_cloned_my_music_tracks_via_fingerprint_and_supports_grid_layout() {
 
     let state = json!({
         "uid": 334765553, "page": 0, "pl_id": "playlist:334765553:1", "is_album": false,
-        "caps": {"locale": "ru", "links": true, "item_actions": true},
-        "playback_auto": true, "grid_tracks": true, "my_lib": lib.to_cache_value()
+        "caps": {"locale": "ru", "links": true, "item_actions": true, "queue_metadata": true},
+        "sequential": true, "grid_tracks": true, "my_lib": lib.to_cache_value()
     });
     let tracks_resp = json!({"count": 1, "items": [pl_track]});
     let meta_resp = json!({"playlist": {"owner_id": 334765553, "id": 1, "title": "Favorites", "photo": {"photo_300": "https://sun9-51.vkuserphoto.ru/pl.jpg"}}});
     let reply = format_playlist_reply(&state, &tracks_resp, Some(&meta_resp));
     assert_eq!(reply["layout"], "grid");
     assert_eq!(reply["items"][0]["liked"], true);
-    // In auto playback mode, queue_metadata is omitted so resolve probes per track cleanly.
-    assert!(reply["items"][0].get("queue_metadata").is_none());
+    assert_eq!(reply["items"][0]["queue_metadata"]["sequential"], true);
 }
 
 #[test]

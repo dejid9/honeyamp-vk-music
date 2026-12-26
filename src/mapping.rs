@@ -39,7 +39,9 @@ fn is_allowed_host(host: &str) -> bool {
     {
         return true;
     }
-    if let Some(mid) = strip_suffix_ci(host, "v4.vkuseraudio.ru") {
+    if let Some(mid) = strip_suffix_ci(host, "v4.vkuseraudio.ru")
+        .or_else(|| strip_suffix_ci(host, "v4.vkuseraudio.net"))
+    {
         if let Some(num) = strip_prefix_ci(mid, "cs1-") {
             return parse_range_u8(num, 1, 90);
         }
