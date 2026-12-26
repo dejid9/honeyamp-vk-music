@@ -9,8 +9,9 @@ use honeyamp_plugin_sdk::Request;
 use honeyamp_plugin_sdk::source::{Layout, Navigation, Page};
 use locale::Lang;
 use mapping::{
-    Caps, HostAllowlist, LinkTarget, VkPlaylistId, VkTrackId, artist_item, clean, like_actions, parse_link_or_id,
-    playlist_item, resolve_audio_url, stream_metadata, strip_stream_details, track_item, url_host, valid_artist_id,
+    AlbumOverride, Caps, HostAllowlist, LinkTarget, VkPlaylistId, VkTrackId, artist_item, clean, like_actions,
+    parse_link_or_id, playlist_item, resolve_audio_url, stream_metadata, strip_stream_details, track_item, url_host,
+    valid_artist_id,
 };
 use serde_json::{Value, json};
 
@@ -356,12 +357,19 @@ fn browse_home(client: &mut VkClient, uid: i64, caps: Caps, allow: &HostAllowlis
     Ok(reply)
 }
 
+struct AlbumHeading<'a> {
+    title: &'a str,
+    artwork: Option<&'a str>,
+    year: Option<u16>,
+    artist: Option<&'a str>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn browse_tracks(
     client: &mut VkClient,
     owner_id: i64,
     album_id: Option<&VkPlaylistId>,
-    heading_meta: Option<(&str, Option<&str>, Option<u16>, Option<&str>)>,
+    heading_meta: Option<AlbumHeading<'_>>,
     page: u32,
     caps: Caps,
     allow: &HostAllowlist,
@@ -387,7 +395,13 @@ fn browse_tracks(
     let alb_id_str = album_id.map(VkPlaylistId::to_item_id);
     let base_idx = page.saturating_mul(PAGE_SIZE) as u16;
     let override_info = match (&alb_id_str, heading_meta) {
-        (Some(id), Some((title, art, year, artist))) => Some((id.as_str(), title, art, year, artist)),
+        (Some(id), Some(h)) => Some(AlbumOverride {
+            id: id.as_str(),
+            title: h.title,
+            artwork: h.artwork,
+            year: h.year,
+            artist: h.artist,
+        }),
         _ => None,
     };
     let items: Vec<Value> = rows
@@ -520,12 +534,12 @@ fn playlist_detail(client: &mut VkClient, pl: &VkPlaylistId, page: u32, caps: Ca
     });
     let uid = client.session.user_id.unwrap_or(0);
     let owned = pl.owner_id == uid;
-    let override_meta = (!title.is_empty()).then_some((
-        title.as_str(),
-        artwork.as_deref(),
+    let override_meta = (!title.is_empty()).then_some(AlbumHeading {
+        title: title.as_str(),
+        artwork: artwork.as_deref(),
         year,
-        album_artist.as_deref(),
-    ));
+        artist: album_artist.as_deref(),
+    });
     let mut reply = browse_tracks(client, pl.owner_id, Some(pl), override_meta, page, caps, allow, owned)?;
     if page == 0
         && caps.links

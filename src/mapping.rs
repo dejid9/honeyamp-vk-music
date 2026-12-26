@@ -54,10 +54,6 @@ impl HostAllowlist {
 pub struct Caps {
     pub lang: Lang,
     pub links: bool,
-    pub roles: bool,
-    pub collection_query: bool,
-    pub collection_tracks: bool,
-    pub release_separator: bool,
     pub categories: bool,
     pub subject: bool,
     pub explicit: bool,
@@ -67,7 +63,6 @@ pub struct Caps {
     pub liked_sections: bool,
     pub stream_details: bool,
     pub queue_metadata: bool,
-    pub queue_ids: bool,
     pub release_metadata: bool,
     pub download_metadata: bool,
     pub known_liked: bool,
@@ -80,10 +75,6 @@ impl Caps {
         Self {
             lang,
             links,
-            roles: params["roles"] == true,
-            collection_query: params["collection_query"] == true,
-            collection_tracks: params["collection_tracks"] == true,
-            release_separator: params["release_separator"] == true,
             categories: params["categories"] == true && !links,
             subject: params["subject"] == true,
             explicit: params["explicit"] == true,
@@ -93,7 +84,6 @@ impl Caps {
             liked_sections: params["liked_sections"] == true,
             stream_details: params["stream_details"] == true,
             queue_metadata: params["queue_metadata"] == true,
-            queue_ids: params["queue_ids"] == true,
             release_metadata: params["release_metadata"] == true,
             download_metadata: params["download_metadata"] == true,
             known_liked: params["known_liked"] == true,
@@ -173,13 +163,10 @@ impl VkPlaylistId {
     }
 
     pub fn parse_item_id(raw: &str) -> Option<Self> {
-        let (is_album, rest) = if let Some(r) = raw.strip_prefix("album:") {
-            (true, r)
-        } else if let Some(r) = raw.strip_prefix("playlist:") {
-            (false, r)
-        } else {
-            return None;
-        };
+        let (is_album, rest) = raw
+            .strip_prefix("album:")
+            .map(|r| (true, r))
+            .or_else(|| raw.strip_prefix("playlist:").map(|r| (false, r)))?;
         let mut parts = rest.split(':');
         let owner_id = parts.next()?.parse::<i64>().ok()?;
         let id = parts.next()?.parse::<u64>().ok().filter(|n| *n > 0)?;
@@ -308,6 +295,7 @@ pub fn valid_https_url(url: &str) -> bool {
         && url_host(url).is_some()
 }
 
+#[cfg(test)]
 pub fn redact_url(url: &str) -> String {
     let base = url.split(['?', '#']).next().unwrap_or(url);
     clean(base)
@@ -536,13 +524,22 @@ pub fn stream_metadata(track: &Value, caps: Caps, allow: &HostAllowlist, liked: 
     Some(meta)
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct AlbumOverride<'a> {
+    pub id: &'a str,
+    pub title: &'a str,
+    pub artwork: Option<&'a str>,
+    pub year: Option<u16>,
+    pub artist: Option<&'a str>,
+}
+
 pub fn track_item(
     track: &Value,
     caps: Caps,
     allow: &HostAllowlist,
     liked: Option<bool>,
     position: Option<u16>,
-    album_override: Option<(&str, &str, Option<&str>, Option<u16>, Option<&str>)>,
+    album_override: Option<AlbumOverride<'_>>,
 ) -> Option<Value> {
     let tid = track_id_from_value(track)?;
     let title = track_title(track);
@@ -575,14 +572,14 @@ pub fn track_item(
     if let Some(ms) = duration_ms {
         item["duration_ms"] = json!(ms);
     }
-    if let Some(url) = album_override.and_then(|(_, _, art, _, _)| art).map(str::to_owned).or_else(|| extract_artwork(track, allow)) {
+    if let Some(url) = album_override.and_then(|o| o.artwork).map(str::to_owned).or_else(|| extract_artwork(track, allow)) {
         item["artwork"] = json!(url);
     }
     if let Some(aid) = first_artist_id(track) {
         item["artist_id"] = json!(aid);
     }
-    if let Some((alb_id, _, _, _, _)) = album_override {
-        item["album_id"] = json!(alb_id);
+    if let Some(alb) = album_override {
+        item["album_id"] = json!(alb.id);
     } else if let Some(alb_id) = album_id_from_track(track) {
         item["album_id"] = json!(alb_id);
     }
@@ -602,23 +599,23 @@ pub fn track_item(
         && can_play
         && let Some(mut meta) = stream_metadata(track, caps, allow, liked)
     {
-        if let Some((alb_id, alb_title, alb_art, alb_year, alb_artist)) = album_override {
-            meta["album_id"] = json!(alb_id);
-            if !alb_title.is_empty() {
-                meta["album"] = json!(alb_title);
+        if let Some(alb) = album_override {
+            meta["album_id"] = json!(alb.id);
+            if !alb.title.is_empty() {
+                meta["album"] = json!(alb.title);
             }
-            if caps.stream_details && let Some(url) = alb_art {
+            if caps.stream_details && let Some(url) = alb.artwork {
                 meta["artwork"] = json!(url);
             }
             if caps.release_metadata {
-                if let Some(y) = alb_year.filter(|n| (1..=9999).contains(n)) {
+                if let Some(y) = alb.year.filter(|n| (1..=9999).contains(n)) {
                     meta["year"] = json!(y);
                 }
                 if let Some(n) = position.filter(|n| *n > 0) {
                     meta["number"] = json!(n);
                 }
             }
-            if caps.download_metadata && let Some(aa) = alb_artist.filter(|s| !s.is_empty()) {
+            if caps.download_metadata && let Some(aa) = alb.artist.filter(|s| !s.is_empty()) {
                 meta["album_artist"] = json!(aa);
             }
         }
