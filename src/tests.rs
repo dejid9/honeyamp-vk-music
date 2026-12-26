@@ -11,7 +11,7 @@ fn manifest_validates_against_honeyamp_050() {
     let raw = include_bytes!("../plugin.json");
     let manifest = Manifest::parse(raw).expect("plugin.json must validate against honeyamp fa63e63");
     assert_eq!(manifest.id, "dejid9.vk-music");
-    assert_eq!(manifest.version.to_string(), "0.3.3");
+    assert_eq!(manifest.version.to_string(), "0.3.4");
     assert_eq!(manifest.runtime, honeyamp_plugins::manifest::Runtime::Wasm);
     assert!(manifest.account.is_none());
     assert_eq!(manifest.provides["honeyamp.playback"].to_string(), "1.2.0");
@@ -107,13 +107,14 @@ fn secrets_status_drives_dynamic_optional_cookies_and_refresh() {
 fn resolve_probes_audio_and_reads_url_from_probe_result() {
     let url = "https://psv4.vkuseraudio.ru/s/v1/amp2/sample.mp3";
     let state = json!({"op": "resolve_done", "caps": {"locale": "ru", "stream_details": true}, "sequential": false, "cookie_keys": ["remixsid"]});
-    let track_resp = json!([{"owner_id": 1, "id": 2, "title": "Test", "duration": 180, "url": url}]);
+    let track_resp = json!([{"owner_id": 1, "id": 2, "title": "Test", "duration": 180, "url": url, "thumb": {"photo_300": "https://sun9-51.vkuserphoto.ru/placeholder.jpg"}}]);
     let probe = handle(Request {
         method: "resume".into(),
         params: json!({"state": state, "result": {"status": 200, "text": json!({"response": track_resp}).to_string()}}),
     })
     .unwrap();
     assert_eq!(probe["$call"]["method"], "http.probe_audio");
+    assert!(probe["$call"]["state"]["meta"].get("artwork").is_none(), "resolve must omit artwork to preserve playlist cover");
     assert!(!probe["$call"]["state"].to_string().contains(url), "signed URL must stay out of state");
 
     let seekable = handle(Request {

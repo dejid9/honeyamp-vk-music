@@ -1740,6 +1740,11 @@ fn resume_resolve(state: &Value, v: &Value, lang: Lang) -> Reply {
     let Some(mut meta) = stream_metadata(raw, caps, allow, None, sequential) else {
         return Ok(json!({"unavailable": true}));
     };
+    // Omit `artwork` from `resolve` so honeyamp (`playback.rs:184`) preserves the cover
+    // already displayed in the playlist/library row instead of overwriting it with VK's placeholder.
+    if let Some(m) = meta.as_object_mut() {
+        m.remove("artwork");
+    }
     meta["extension"] = json!(ext);
     if !sequential {
         // In Range/ETag mode, verify the CDN node via `http.probe_audio` before promising seeking.
