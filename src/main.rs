@@ -745,7 +745,7 @@ fn browse_tracks(
     let reply = build_tracks_reply(&resp, album_id, heading_meta, page, caps, allow, like_mode, sequential);
     if matches!(like_mode, TrackLikeMode::AllLiked)
         && page == 0
-        && let Some(cache) = save_cache
+        && save_cache.is_some()
         && let Some(rows) = resp["items"].as_array()
         && resp["count"].as_u64().is_some_and(|total| total == rows.len() as u64 && total <= 1000)
     {
@@ -757,7 +757,6 @@ fn browse_tracks(
         }
         return Ok(cache_my_tracks_reply(reply, &keys));
     }
-    let _ = save_cache;
     Ok(reply)
 }
 
