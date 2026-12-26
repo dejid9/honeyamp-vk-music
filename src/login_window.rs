@@ -35,7 +35,7 @@ mod win {
             .map_err(|e| format!("Cannot create sign-in window: {e}"))?;
 
         let mut web_context = WebContext::new(Some(profile_dir.clone()));
-        let webview = WebViewBuilder::new_with_web_context(&mut web_context)
+        let webview = WebViewBuilder::with_web_context(&mut web_context)
             .with_url("https://vk.ru/")
             .build(&window)
             .map_err(|e| {

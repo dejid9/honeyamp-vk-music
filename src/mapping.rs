@@ -10,7 +10,6 @@ const MANIFEST_JSON: &str = include_str!("../plugin.json");
 #[derive(Clone, Debug)]
 pub struct HostAllowlist {
     pub network: BTreeSet<String>,
-    pub audio_redirect: BTreeSet<String>,
 }
 
 impl HostAllowlist {
@@ -21,7 +20,6 @@ impl HostAllowlist {
 
     pub fn from_manifest_json(text: &str) -> Self {
         let mut network = BTreeSet::new();
-        let mut audio_redirect = BTreeSet::new();
         if let Ok(value) = serde_json::from_str::<Value>(text)
             && let Some(perms) = value["permissions"].as_array()
         {
@@ -29,24 +27,13 @@ impl HostAllowlist {
                 if let Some(host) = perm["network"].as_str() {
                     network.insert(host.to_ascii_lowercase());
                 }
-                if let Some(parent) = perm["audio_redirect"].as_str() {
-                    audio_redirect.insert(parent.to_ascii_lowercase());
-                }
             }
         }
-        Self { network, audio_redirect }
+        Self { network }
     }
 
     pub fn allows_network(&self, host: &str) -> bool {
         self.network.contains(&host.to_ascii_lowercase())
-    }
-
-    pub fn allows_audio_redirect(&self, host: &str) -> bool {
-        let lower = host.to_ascii_lowercase();
-        if self.network.contains(&lower) {
-            return true;
-        }
-        lower.split_once('.').is_some_and(|(_, parent)| self.audio_redirect.contains(parent))
     }
 }
 
