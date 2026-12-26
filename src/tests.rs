@@ -13,10 +13,14 @@ fn manifest_validates_against_honeyamp() {
     let raw = include_bytes!("../plugin.json");
     let manifest = Manifest::parse(raw).expect("plugin.json must pass honeyamp Manifest::parse");
     assert_eq!(manifest.id, "dejid9.vk-music");
+    assert_eq!(manifest.version.to_string(), "0.2.0");
     assert_eq!(manifest.runtime, honeyamp_plugins::manifest::Runtime::Native);
     assert!(manifest.provides.contains_key("honeyamp.music-source"));
     assert!(manifest.provides.contains_key("honeyamp.playback"));
     assert!(manifest.provides.contains_key("honeyamp.radio"));
+    assert!(manifest.actions.contains_key("login"));
+    assert!(manifest.actions.contains_key("login-manual"));
+    assert!(manifest.settings.contains_key("seekable-streams"));
     assert!(manifest.permissions.contains(&honeyamp_plugins::Permission::NativeCode));
     assert!(manifest.permissions.contains(&honeyamp_plugins::Permission::Network("web.api.vk.ru".into())));
     assert!(manifest.permissions.contains(&honeyamp_plugins::Permission::Network("psv4.vkuseraudio.ru".into())));
@@ -43,6 +47,64 @@ fn describe_respects_locale_start_setting_and_flags() {
     assert_eq!(en["tabs"][0]["id"], "home");
     assert!(en.get("roles").is_none());
     assert!(en.get("collection_query").is_none());
+}
+
+#[test]
+fn home_links_match_section_titles_to_avoid_duplicate_subtabs() {
+    let caps = Caps::from_params(&json!({"locale": "ru", "links": true, "liked_sections": true, "action_labels": true}));
+    let allow = HostAllowlist::global();
+    let sample_pl = playlist_item(
+        &json!({"owner_id": 334765553, "id": 10, "title": "My list", "count": 5, "is_following": false}),
+        caps,
+        allow,
+        Some(false),
+        Some(334765553),
+    )
+    .unwrap();
+    // User's own playlist must NOT expose like/unlike actions (unlike would delete it).
+    assert!(sample_pl.get("liked").is_none());
+    let sample_alb = playlist_item(
+        &json!({"owner_id": -2000123, "id": 77, "title": "Album", "count": 10, "is_following": true}),
+        caps,
+        allow,
+        Some(true),
+        Some(334765553),
+    )
+    .unwrap();
+    assert_eq!(sample_alb["liked"], true);
+    let sample_tr = track_item(
+        &json!({"owner_id": 334765553, "id": 1, "title": "Song", "artist": "Art", "duration": 180, "is_licensed": true}),
+        caps,
+        allow,
+        Some(true),
+        None,
+        None,
+        true,
+    )
+    .unwrap();
+    let page = build_home_page(caps, vec![sample_pl], vec![sample_alb], vec![sample_tr]);
+    let section_titles: Vec<&str> = page["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["title"].as_str())
+        .collect();
+    for link in page["links"].as_array().unwrap() {
+        let title = link["title"].as_str().unwrap();
+        assert!(
+            section_titles.contains(&title),
+            "link '{title}' must match a section title so honeyamp doesn't render a duplicate subtab"
+        );
+    }
+}
+
+#[test]
+fn playlist_tracks_do_not_get_false_liked_marks() {
+    let mut keys = HashSet::new();
+    keys.insert((334765553, 1));
+    assert_eq!(membership(&json!({"owner_id": 334765553, "id": 1}), Some(&keys)), Some(true));
+    assert_eq!(membership(&json!({"owner_id": -2001485874, "id": 6485874}), Some(&keys)), Some(false));
+    assert_eq!(membership(&json!({"owner_id": -2001485874, "id": 6485874}), None), None);
 }
 
 #[test]
@@ -82,15 +144,15 @@ fn parses_vk_links() {
         Some(LinkTarget::Artist("daftpunk".into()))
     );
     assert_eq!(
-        parse_link_or_id("https://vk.ru/audio334765553_12345_abc"),
-        Some(LinkTarget::Track(VkTrackId { owner_id: 334765553, id: 12345, access_key: Some("abc".into()) }))
+        parse_link_or_id("https://vk.ru/audio-2001485874_6485874"),
+        Some(LinkTarget::Track(VkTrackId { owner_id: -2001485874, id: 6485874, access_key: None }))
     );
     assert_eq!(parse_link_or_id("https://vk.ru/audios334765553"), Some(LinkTarget::OwnerLibrary(334765553)));
     assert!(parse_link_or_id("https://evil.example/music/album/-1_2").is_none());
 }
 
 #[test]
-fn normalizes_audio_and_artwork_urls() {
+fn normalizes_audio_deterministically_for_mp3_and_artwork() {
     let allow = HostAllowlist::global();
     assert_eq!(
         normalize_audio_url("https://psv4.vkuseraudio.ru/s/v1/amp2/abc.mp3?extra=123"),
@@ -104,14 +166,15 @@ fn normalizes_audio_and_artwork_urls() {
     assert!(normalize_audio_url("http://psv4.vkuseraudio.ru/a.mp3").is_none());
     assert_eq!(redact_url("https://psv4.vkuseraudio.ru/s/v1/amp2/abc.mp3?extra=secret"), "https://psv4.vkuseraudio.ru/s/v1/amp2/abc.mp3");
 
-    let licensed = json!({
+    // Non-mp3 fallback streams must not silently flip extension from mp3 to m4a.
+    let only_m4a = json!({
         "url": "",
         "audio_streams": [
             {"type": "dash", "url": "https://vd123.okcdn.ru/manifest.mpd"},
             {"type": "aac", "url": "https://vd123.okcdn.ru/track.m4a"}
         ]
     });
-    assert_eq!(resolve_audio_url(&licensed), Some(("https://vd123.okcdn.ru/track.m4a".into(), "m4a")));
+    assert_eq!(resolve_audio_url(&only_m4a), None);
 
     let track_with_art = json!({
         "thumb": {
@@ -124,7 +187,7 @@ fn normalizes_audio_and_artwork_urls() {
 }
 
 #[test]
-fn maps_ugc_and_licensed_tracks_respecting_caps() {
+fn maps_ugc_and_licensed_tracks_with_consistent_sequential_flag() {
     let allow = HostAllowlist::global();
     let caps = Caps::from_params(&json!({
         "locale": "ru",
@@ -150,7 +213,7 @@ fn maps_ugc_and_licensed_tracks_respecting_caps() {
         "album": {"owner_id": -2000111, "id": 77, "title": "Shelter (Single)"}
     });
     assert_eq!(artist_names(&raw), "Porter Robinson, Madeon");
-    let item = track_item(&raw, caps, allow, Some(false), None, None).unwrap();
+    let item = track_item(&raw, caps, allow, Some(false), None, None, true).unwrap();
     assert_eq!(item["id"], "track:-2000123456:456239017");
     assert_eq!(item["duration_ms"], 219_000);
     assert_eq!(item["play"], true);
@@ -160,7 +223,13 @@ fn maps_ugc_and_licensed_tracks_respecting_caps() {
     assert_eq!(item["artist_id"], "artist:12345");
     assert_eq!(item["album_id"], "album:-2000111:77");
     assert_eq!(item["queue_metadata"]["genre"], "Электропоп и диско");
+    assert_eq!(item["queue_metadata"]["extension"], "mp3");
+    assert_eq!(item["queue_metadata"]["sequential"], true);
     assert!(item["queue_metadata"].get("url").is_none());
+
+    let meta_seekable = stream_metadata(&raw, caps, allow, Some(false), false).unwrap();
+    assert_eq!(meta_seekable["extension"], "mp3");
+    assert!(meta_seekable.get("sequential").is_none());
 }
 
 #[test]

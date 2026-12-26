@@ -5,7 +5,7 @@
     "description":  "Browse, search and stream VK Music (experimental native plugin).",
     "author":  "dejid9",
     "author_link":  "https://github.com/dejid9",
-    "version":  "0.1.0",
+    "version":  "0.2.0",
     "mp3_export_folder":  "VK Music",
     "runtime":  "native",
     "license":  "GPL-3.0-or-later",
@@ -627,7 +627,7 @@
     "actions":  {
                     "login":  {
                                   "label":  "Sign in to VK Music",
-                                  "description":  "Open a local browser page to save VK cookies (remixsid, p) or an API token into the OS credential store.",
+                                  "description":  "Open a native VK sign-in window (QR code, phone/email, 2FA) and save the session in the OS credential store.",
                                   "mode":  "job",
                                   "command":  "vk-login"
                               },
@@ -654,7 +654,13 @@
                                    "targets":  [
                                                    "item"
                                                ]
-                               }
+                               },
+                    "login-manual":  {
+                                         "label":  "Sign in with cookies or token",
+                                         "description":  "Fallback: open a local browser page to paste VK cookies (remixsid, p) or an API token manually.",
+                                         "mode":  "job",
+                                         "command":  "vk-login-manual"
+                                     }
                 },
     "settings":  {
                      "start":  {
@@ -669,14 +675,14 @@
                                                             ]
                                             }
                                },
-                     "probe-range":  {
-                                         "label":  "Check MP3 seek support",
-                                         "description":  "Probe VK audio links for HTTP Range and strong ETag support before playback. Disable for faster starts in sequential mode.",
-                                         "default":  true,
-                                         "kind":  {
-                                                      "type":  "bool"
-                                                  }
-                                     }
+                     "seekable-streams":  {
+                                              "label":  "Enable HTTP Range seeking (experimental)",
+                                              "description":  "Keep disabled (default) for reliable playback without \u0027stream format changed\u0027 errors. Turn on only if your VK CDN node returns HTTP 206 with strong ETag.",
+                                              "default":  false,
+                                              "kind":  {
+                                                           "type":  "bool"
+                                                       }
+                                          }
                  },
     "translations":  {
                          "en":  {
@@ -686,7 +692,8 @@
                                                     "logout":  "Sign out of VK Music",
                                                     "check":  "Check VK Music account",
                                                     "like":  "Add to My Music",
-                                                    "unlike":  "Remove from My Music"
+                                                    "unlike":  "Remove from My Music",
+                                                    "login-manual":  "Sign in with cookies or token"
                                                 },
                                     "settings":  {
                                                      "start":  {
@@ -697,10 +704,10 @@
                                                                                    "library-tracks":  "My tracks"
                                                                                }
                                                                },
-                                                     "probe-range":  {
-                                                                         "label":  "Check MP3 seek support",
-                                                                         "description":  "Probe audio links for seeking support before playback."
-                                                                     }
+                                                     "seekable-streams":  {
+                                                                              "label":  "Enable HTTP Range seeking (experimental)",
+                                                                              "description":  "Keep disabled for reliable playback without \u0027stream format changed\u0027 errors."
+                                                                          }
                                                  }
                                 },
                          "ru":  {
@@ -710,7 +717,8 @@
                                                     "logout":  "Выйти из ВК Музыки",
                                                     "check":  "Проверить аккаунт ВК Музыки",
                                                     "like":  "Добавить в мою музыку",
-                                                    "unlike":  "Удалить из моей музыки"
+                                                    "unlike":  "Удалить из моей музыки",
+                                                    "login-manual":  "Войти по кукам или токену"
                                                 },
                                     "settings":  {
                                                      "start":  {
@@ -721,10 +729,10 @@
                                                                                    "library-tracks":  "Мои треки"
                                                                                }
                                                                },
-                                                     "probe-range":  {
-                                                                         "label":  "Проверять перемотку MP3",
-                                                                         "description":  "Проверять поддержку Range/ETag перед запуском трека. Отключите для быстрого старта в последовательном режиме."
-                                                                     }
+                                                     "seekable-streams":  {
+                                                                              "label":  "Включить перемотку Range/ETag (экспериментально)",
+                                                                              "description":  "Оставьте выключенным для надёжного воспроизведения без ошибки «stream format changed»."
+                                                                          }
                                                  }
                                 }
                      }

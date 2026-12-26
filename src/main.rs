@@ -1,7 +1,10 @@
+#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
+
 mod api;
 mod credentials;
 mod locale;
 mod login;
+mod login_window;
 mod mapping;
 
 use api::{VkClient, VkError};
@@ -14,15 +17,51 @@ use mapping::{
     valid_artist_id,
 };
 use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::process::{Child, Stdio};
 
 const PAGE_SIZE: u32 = 24;
 const MAX_PLAYLIST_ITEMS: u32 = 100;
 
 type Reply = Result<Value, String>;
 
+enum LoginState {
+    Manual(login::Wizard),
+    Window { child: Child, profile_dir: PathBuf },
+}
+
+impl LoginState {
+    fn stop(&mut self) {
+        if let Self::Window { child, profile_dir } = self {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_dir_all(profile_dir);
+        }
+    }
+}
+
 fn main() -> std::io::Result<()> {
-    let mut wizard: Option<login::Wizard> = None;
-    honeyamp_plugin_sdk::run_session(|req| handle(req, &mut wizard))
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(dir) = args.get(2).filter(|_| args.get(1).map(String::as_str) == Some("--vk-login-window")) {
+        let lang = default_lang();
+        match login_window::run(PathBuf::from(dir), lang) {
+            Ok(msg) => {
+                println!("{msg}");
+                std::process::exit(0);
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
+    }
+    let mut login_state: Option<LoginState> = None;
+    let res = honeyamp_plugin_sdk::run_session(|req| handle(req, &mut login_state));
+    if let Some(mut st) = login_state {
+        st.stop();
+    }
+    res
 }
 
 fn default_lang() -> Lang {
@@ -36,12 +75,14 @@ fn default_lang() -> Lang {
     Lang::Ru
 }
 
-fn handle(request: Request, wizard: &mut Option<login::Wizard>) -> Reply {
+fn handle(request: Request, login_state: &mut Option<LoginState>) -> Reply {
     match request.method.as_str() {
-        "action.run" => action_run(&request.params, wizard),
-        "action.tick" => action_tick(wizard),
+        "action.run" => action_run(&request.params, login_state),
+        "action.tick" => action_tick(login_state),
         "action.cancel" => {
-            *wizard = None;
+            if let Some(mut st) = login_state.take() {
+                st.stop();
+            }
             Ok(Value::Null)
         }
         "interface.call" => interface_call(&request.params),
@@ -50,13 +91,64 @@ fn handle(request: Request, wizard: &mut Option<login::Wizard>) -> Reply {
     }
 }
 
-fn action_run(params: &Value, wizard: &mut Option<login::Wizard>) -> Reply {
+fn webview_profile_dir(context: &Value) -> PathBuf {
+    let pid = std::process::id();
+    if let Some(cache_dir) = context["cache_dir"].as_str().filter(|s| !s.is_empty()) {
+        return PathBuf::from(cache_dir).join(format!("vk-webview-{pid}"));
+    }
+    if let Some(data_dir) = context["data_dir"].as_str().filter(|s| !s.is_empty()) {
+        return PathBuf::from(data_dir).join(format!("vk-webview-{pid}"));
+    }
+    std::env::temp_dir().join(format!("honeyamp-vk-webview-{pid}"))
+}
+
+fn start_login_window(context: &Value, lang: Lang) -> Result<LoginState, String> {
+    let exe = std::env::current_exe().map_err(|_| "Cannot locate plugin executable.")?;
+    let profile_dir = webview_profile_dir(context);
+    let _ = std::fs::create_dir_all(&profile_dir);
+    let child = std::process::Command::new(exe)
+        .arg("--vk-login-window")
+        .arg(&profile_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| lang.text("Не удалось открыть окно входа. Попробуйте :vk-login-manual.", "Could not open sign-in window. Try :vk-login-manual.").to_owned())?;
+    Ok(LoginState::Window { child, profile_dir })
+}
+
+fn action_run(params: &Value, login_state: &mut Option<LoginState>) -> Reply {
     let action = params["action"].as_str().ok_or("Missing action.")?;
     let lang = default_lang();
     match action {
         "login" => {
+            if cfg!(windows) {
+                let st = start_login_window(&params["context"], lang)?;
+                *login_state = Some(st);
+                Ok(json!({
+                    "progress": {
+                        "done": 0,
+                        "total": 1,
+                        "message": lang.text("Войдите в ВК в открывшемся окне…", "Sign in to VK in the opened window…")
+                    },
+                    "next_ms": 250
+                }))
+            } else {
+                let server = login::Wizard::start(lang)?;
+                *login_state = Some(LoginState::Manual(server));
+                Ok(json!({
+                    "progress": {
+                        "done": 0,
+                        "total": 1,
+                        "message": lang.text("Ожидаю вход в браузере…", "Waiting for sign-in in browser…")
+                    },
+                    "next_ms": 250
+                }))
+            }
+        }
+        "login-manual" => {
             let server = login::Wizard::start(lang)?;
-            *wizard = Some(server);
+            *login_state = Some(LoginState::Manual(server));
             Ok(json!({
                 "progress": {
                     "done": 0,
@@ -80,7 +172,10 @@ fn action_run(params: &Value, wizard: &mut Option<login::Wizard>) -> Reply {
             let (uid, name) = client.current_user().map_err(|e| e.message(lang))?;
             let sub = match client.subscription_active() {
                 Some(true) => lang.text("подписка активна", "subscription active"),
-                Some(false) => lang.text("без подписки (доступность треков зависит от ВК)", "no active subscription (track availability depends on VK)"),
+                Some(false) => lang.text(
+                    "без подписки (доступность треков зависит от ВК)",
+                    "no active subscription (track availability depends on VK)",
+                ),
                 None => lang.text("статус подписки неизвестен", "subscription status unknown"),
             };
             let msg = if lang.is_ru() {
@@ -95,28 +190,68 @@ fn action_run(params: &Value, wizard: &mut Option<login::Wizard>) -> Reply {
     }
 }
 
-fn action_tick(wizard: &mut Option<login::Wizard>) -> Reply {
+fn action_tick(login_state: &mut Option<LoginState>) -> Reply {
     let lang = default_lang();
-    let Some(server) = wizard.as_mut() else {
+    let Some(state) = login_state.as_mut() else {
         return Ok(json!({"message": lang.text("Окно входа закрыто.", "Sign-in session closed.")}));
     };
-    match server.poll() {
-        Ok(Some(msg)) => {
-            *wizard = None;
-            Ok(json!({"message": msg}))
-        }
-        Ok(None) => Ok(json!({
-            "progress": {
-                "done": 0,
-                "total": 1,
-                "message": lang.text("Ожидаю вход в браузере…", "Waiting for sign-in in browser…")
-            },
-            "next_ms": 250
-        })),
-        Err(err) => {
-            *wizard = None;
-            Err(err)
-        }
+    match state {
+        LoginState::Manual(server) => match server.poll() {
+            Ok(Some(msg)) => {
+                *login_state = None;
+                Ok(json!({"message": msg}))
+            }
+            Ok(None) => Ok(json!({
+                "progress": {
+                    "done": 0,
+                    "total": 1,
+                    "message": lang.text("Ожидаю вход в браузере…", "Waiting for sign-in in browser…")
+                },
+                "next_ms": 250
+            })),
+            Err(err) => {
+                *login_state = None;
+                Err(err)
+            }
+        },
+        LoginState::Window { child, profile_dir } => match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut out = String::new();
+                let mut err = String::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    let _ = std::io::Read::read_to_string(&mut stdout, &mut out);
+                }
+                if let Some(mut stderr) = child.stderr.take() {
+                    let _ = std::io::Read::read_to_string(&mut stderr, &mut err);
+                }
+                let _ = std::fs::remove_dir_all(&*profile_dir);
+                *login_state = None;
+                if status.success() {
+                    let msg = out.trim();
+                    Ok(json!({"message": if msg.is_empty() { lang.text("Вход в ВК Музыку выполнен.", "Signed in to VK Music.") } else { msg }}))
+                } else {
+                    let msg = err.trim();
+                    Err(if msg.is_empty() {
+                        lang.text("Вход отменён.", "Sign-in cancelled.").into()
+                    } else {
+                        msg.to_owned()
+                    })
+                }
+            }
+            Ok(None) => Ok(json!({
+                "progress": {
+                    "done": 0,
+                    "total": 1,
+                    "message": lang.text("Войдите в ВК в открывшемся окне…", "Sign in to VK in the opened window…")
+                },
+                "next_ms": 250
+            })),
+            Err(_) => {
+                state.stop();
+                *login_state = None;
+                Err(lang.text("Не удалось отследить окно входа.", "Lost track of sign-in window.").into())
+            }
+        },
     }
 }
 
@@ -135,6 +270,20 @@ fn handle_like(selection: &Value, add: bool, lang: Lang) -> Reply {
         let method = if add { "audio.add" } else { "audio.delete" };
         client.call(method, &params).map_err(|e| e.message(lang))?;
     } else if let Some(pl) = VkPlaylistId::parse_item_id(id_str) {
+        let uid = client.ensure_user_id().map_err(|e| e.message(lang))?;
+        if !add && pl.owner_id == uid {
+            return Err(lang
+                .text(
+                    "Нельзя убрать собственный плейлист этой кнопкой — это удалит его в ВК.",
+                    "Cannot remove your own playlist with this button — that would delete it on VK.",
+                )
+                .into());
+        }
+        if add && pl.owner_id == uid {
+            return Err(lang
+                .text("Этот плейлист уже принадлежит вам.", "This playlist already belongs to you.")
+                .into());
+        }
         let oid = pl.owner_id.to_string();
         let pid = pl.id.to_string();
         let mut params = vec![("owner_id", oid.as_str()), ("playlist_id", pid.as_str())];
@@ -144,7 +293,12 @@ fn handle_like(selection: &Value, add: bool, lang: Lang) -> Reply {
         let method = if add { "audio.followPlaylist" } else { "audio.deletePlaylist" };
         client.call(method, &params).map_err(|e| e.message(lang))?;
     } else {
-        return Err(lang.text("Это действие доступно только для треков, альбомов и плейлистов.", "This action supports tracks, albums, and playlists only.").into());
+        return Err(lang
+            .text(
+                "Это действие доступно только для треков, альбомов и плейлистов.",
+                "This action supports tracks, albums, and playlists only.",
+            )
+            .into());
     }
 
     let message = if add {
@@ -166,31 +320,34 @@ fn interface_call(v: &Value) -> Reply {
     if !params.is_object() {
         return Err("Expected params object.".into());
     }
-    match iface {
-        "honeyamp.music-source" if method == "describe" => {
-            Ok(json!({"$call": {"method": "settings.get", "params": {}, "state": {"op": "describe", "params": params}}}))
-        }
-        "honeyamp.music-source" if method == "browse" && params["tab"] == "home" => {
-            Ok(json!({"$call": {"method": "settings.get", "params": {}, "state": {"op": "browse", "params": params}}}))
-        }
-        "honeyamp.playback" if method == "resolve" => {
-            Ok(json!({"$call": {"method": "settings.get", "params": {}, "state": {"op": "resolve", "params": params}}}))
-        }
-        "honeyamp.music-source" => source_call(method, params, &Value::Null),
-        "honeyamp.playback" if method == "metadata" => playback_metadata(params),
-        "honeyamp.radio" if method == "next" => radio_next(params),
-        _ => Err("Unknown interface or method.".into()),
-    }
+    // Always read settings so `metadata`, `queue_metadata`, `radio.next`, and `resolve`
+    // agree 100% on `sequential` and never trigger honeyamp's `"stream format changed"` check.
+    let op = match (iface, method) {
+        ("honeyamp.music-source", "describe") => "describe",
+        ("honeyamp.music-source", "browse") => "browse",
+        ("honeyamp.music-source", "detail") => "detail",
+        ("honeyamp.music-source", "search") => "search",
+        ("honeyamp.playback", "resolve") => "resolve",
+        ("honeyamp.playback", "metadata") => "metadata",
+        ("honeyamp.radio", "next") => "radio",
+        _ => return Err("Unknown interface or method.".into()),
+    };
+    Ok(json!({"$call": {"method": "settings.get", "params": {}, "state": {"op": op, "params": params}}}))
 }
 
 fn resume(v: &Value) -> Reply {
     let state = &v["state"];
     let settings = &v["result"];
     let params = &state["params"];
+    let sequential = !settings["seekable-streams"].as_bool().unwrap_or(false);
     match state["op"].as_str().unwrap_or_default() {
         "describe" => Ok(describe(params, settings)),
-        "browse" => source_call("browse", params, settings),
-        "resolve" => playback_resolve(params, settings),
+        "browse" | "detail" | "search" => {
+            source_call(state["op"].as_str().unwrap_or_default(), params, sequential)
+        }
+        "resolve" => playback_resolve(params, sequential),
+        "metadata" => playback_metadata(params, sequential),
+        "radio" => radio_next(params, sequential),
         _ => Err("Unknown continuation.".into()),
     }
 }
@@ -237,7 +394,14 @@ fn parse_cursor(cursor: &Value) -> Result<u32, String> {
     }
 }
 
-fn source_call(method: &str, params: &Value, _settings: &Value) -> Reply {
+fn membership(raw: &Value, my_keys: Option<&HashSet<(i64, u64)>>) -> Option<bool> {
+    let keys = my_keys?;
+    let oid = raw["owner_id"].as_i64()?;
+    let id = raw["id"].as_u64()?;
+    Some(keys.contains(&(oid, id)))
+}
+
+fn source_call(method: &str, params: &Value, sequential: bool) -> Reply {
     let caps = Caps::from_params(params);
     let page = parse_cursor(&params["cursor"])?;
     let allow = HostAllowlist::global();
@@ -246,38 +410,45 @@ fn source_call(method: &str, params: &Value, _settings: &Value) -> Reply {
     match method {
         "browse" => {
             let tab = params["tab"].as_str().unwrap_or("home");
-            browse(&mut client, tab, page, caps, allow)
+            browse(&mut client, tab, page, caps, allow, sequential)
         }
         "detail" => {
             let id = params["id"].as_str().ok_or("Missing item ID.")?;
-            detail(&mut client, id, page, caps, allow)
+            detail(&mut client, id, page, caps, allow, sequential)
         }
         "search" => {
             let query = params["query"].as_str().unwrap_or_default().trim();
-            search(&mut client, query, page, caps, allow)
+            search(&mut client, query, page, caps, allow, sequential)
         }
         _ => Err("Unknown music-source method.".into()),
     }
 }
 
-fn browse(client: &mut VkClient, tab: &str, page: u32, caps: Caps, allow: &HostAllowlist) -> Reply {
+fn browse(client: &mut VkClient, tab: &str, page: u32, caps: Caps, allow: &HostAllowlist, sequential: bool) -> Reply {
     let uid = client.ensure_user_id().map_err(|e| e.message(caps.lang))?;
     match tab {
         "home" => {
             if page != 0 {
                 return Err("Invalid cursor.".into());
             }
-            browse_home(client, uid, caps, allow)
+            browse_home(client, uid, caps, allow, sequential)
         }
-        "library-tracks" => browse_tracks(client, uid, None, None, page, caps, allow, true),
-        "library-playlists" => browse_playlists(client, uid, "owned,followed", page, caps, allow, Some(false)),
-        "library-albums" => browse_playlists(client, uid, "albums", page, caps, allow, Some(true)),
-        "explore" => browse_recommendations(client, uid, None, page, caps, allow),
+        "library-tracks" => browse_tracks(client, uid, None, None, page, caps, allow, TrackLikeMode::AllLiked, sequential),
+        "library-playlists" => browse_playlists(client, uid, "owned,followed", page, caps, allow, Some(false), uid),
+        "library-albums" => browse_playlists(client, uid, "albums", page, caps, allow, Some(true), uid),
+        "explore" => browse_recommendations(client, uid, None, page, caps, allow, sequential),
         _ => Err("Unknown tab.".into()),
     }
 }
 
-fn browse_home(client: &mut VkClient, uid: i64, caps: Caps, allow: &HostAllowlist) -> Reply {
+/// Build the Home page cleanly. Every `page.link` title matches its `section.title`
+/// exactly so honeyamp displays inline "Show All" buttons instead of redundant subtabs.
+pub fn build_home_page(
+    caps: Caps,
+    playlists: Vec<Value>,
+    albums: Vec<Value>,
+    recent_tracks: Vec<Value>,
+) -> Value {
     let mut p = Page::default();
     p.section(
         caps.lang.text("Радио", "Radio"),
@@ -292,69 +463,93 @@ fn browse_home(client: &mut VkClient, uid: i64, caps: Caps, allow: &HostAllowlis
         })],
     );
 
-    let uid_s = uid.to_string();
-    if let Ok(resp) = client.call("audio.getPlaylists", &[("owner_id", &uid_s), ("filters", "owned,followed"), ("count", "8"), ("offset", "0")]) {
-        let items: Vec<Value> = resp["items"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|v| playlist_item(v, caps, allow, Some(false)))
-            .collect();
-        if !items.is_empty() {
-            if caps.links {
-                p.link("tab:library-playlists", caps.lang.text("Плейлисты", "Playlists"));
-            }
-            p.section(caps.lang.text("Мои плейлисты", "My playlists"), Layout::Grid, items);
+    if !playlists.is_empty() {
+        let title = caps.lang.text("Мои плейлисты", "My playlists");
+        if caps.links {
+            p.link("tab:library-playlists", title);
+        }
+        p.section(title, Layout::Grid, playlists);
+    }
+
+    if !albums.is_empty() {
+        let title = caps.lang.text("Сохранённые альбомы", "Saved albums");
+        if caps.links {
+            p.link("tab:library-albums", title);
+        }
+        if caps.liked_sections {
+            p.liked_section(title, Layout::Grid, albums);
+        } else {
+            p.section(title, Layout::Grid, albums);
         }
     }
 
-    if let Ok(resp) = client.call("audio.getPlaylists", &[("owner_id", &uid_s), ("filters", "albums"), ("count", "8"), ("offset", "0")]) {
-        let items: Vec<Value> = resp["items"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|v| playlist_item(v, caps, allow, Some(true)))
-            .collect();
-        if !items.is_empty() {
-            if caps.links {
-                p.link("tab:library-albums", caps.lang.text("Альбомы", "Albums"));
-            }
-            if caps.liked_sections {
-                p.liked_section(caps.lang.text("Сохранённые альбомы", "Saved albums"), Layout::Grid, items);
-            } else {
-                p.section(caps.lang.text("Сохранённые альбомы", "Saved albums"), Layout::Grid, items);
-            }
+    if !recent_tracks.is_empty() {
+        let title = caps.lang.text("Недавно добавленные треки", "Recently added tracks");
+        if caps.links {
+            p.link("tab:library-tracks", title);
         }
-    }
-
-    if let Ok(resp) = client.call("audio.get", &[("owner_id", &uid_s), ("count", "12"), ("offset", "0")]) {
-        let items: Vec<Value> = resp["items"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|v| track_item(v, caps, allow, Some(true), None, None))
-            .collect();
-        if !items.is_empty() {
-            if caps.links {
-                p.link("tab:library-tracks", caps.lang.text("Мои треки", "My tracks"));
-            }
-            if caps.liked_sections {
-                p.liked_section(caps.lang.text("Недавно добавленные треки", "Recently added tracks"), Layout::Rows, items);
-            } else {
-                p.section(caps.lang.text("Недавно добавленные треки", "Recently added tracks"), Layout::Rows, items);
-            }
+        if caps.liked_sections {
+            p.liked_section(title, Layout::Rows, recent_tracks);
+        } else {
+            p.section(title, Layout::Rows, recent_tracks);
         }
-    }
-
-    if caps.links {
-        p.link("tab:explore", caps.lang.text("Обзор", "Explore"));
     }
 
     let mut reply = p.finish(None);
     if caps.action_labels {
         reply["action_labels"] = locale::action_labels(caps.lang);
     }
-    Ok(reply)
+    reply
+}
+
+fn browse_home(client: &mut VkClient, uid: i64, caps: Caps, allow: &HostAllowlist, sequential: bool) -> Reply {
+    let uid_s = uid.to_string();
+    let playlists = client
+        .call("audio.getPlaylists", &[("owner_id", &uid_s), ("filters", "owned,followed"), ("count", "8"), ("offset", "0")])
+        .ok()
+        .map(|resp| {
+            resp["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| playlist_item(v, caps, allow, Some(false), Some(uid)))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let albums = client
+        .call("audio.getPlaylists", &[("owner_id", &uid_s), ("filters", "albums"), ("count", "8"), ("offset", "0")])
+        .ok()
+        .map(|resp| {
+            resp["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| playlist_item(v, caps, allow, Some(true), Some(uid)))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let recent_tracks = client
+        .call("audio.get", &[("owner_id", &uid_s), ("count", "12"), ("offset", "0")])
+        .ok()
+        .map(|resp| {
+            resp["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| track_item(v, caps, allow, Some(true), None, None, sequential))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(build_home_page(caps, playlists, albums, recent_tracks))
+}
+
+#[derive(Clone, Copy)]
+enum TrackLikeMode<'a> {
+    AllLiked,
+    Check(Option<&'a HashSet<(i64, u64)>>),
 }
 
 struct AlbumHeading<'a> {
@@ -373,7 +568,8 @@ fn browse_tracks(
     page: u32,
     caps: Caps,
     allow: &HostAllowlist,
-    liked: bool,
+    like_mode: TrackLikeMode<'_>,
+    sequential: bool,
 ) -> Reply {
     let oid = owner_id.to_string();
     let offset = page.saturating_mul(PAGE_SIZE).to_string();
@@ -409,13 +605,17 @@ fn browse_tracks(
         .enumerate()
         .filter_map(|(i, v)| {
             let pos = album_id.map(|_| base_idx.saturating_add(i as u16 + 1));
-            track_item(v, caps, allow, liked.then_some(true), pos, override_info)
+            let liked = match like_mode {
+                TrackLikeMode::AllLiked => Some(true),
+                TrackLikeMode::Check(keys) => membership(v, keys),
+            };
+            track_item(v, caps, allow, liked, pos, override_info, sequential)
         })
         .collect();
     let more = !rows.is_empty() && u64::from(page.saturating_add(1).saturating_mul(PAGE_SIZE)) < total;
     let next = more.then(|| (page + 1).to_string());
     let mut reply = json!({"items": items, "next_cursor": next});
-    if liked && caps.liked_collection {
+    if matches!(like_mode, TrackLikeMode::AllLiked) && caps.liked_collection {
         reply["liked_collection"] = json!(true);
     }
     if caps.action_labels {
@@ -424,6 +624,7 @@ fn browse_tracks(
     Ok(reply)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn browse_playlists(
     client: &mut VkClient,
     owner_id: i64,
@@ -432,6 +633,7 @@ fn browse_playlists(
     caps: Caps,
     allow: &HostAllowlist,
     force_album: Option<bool>,
+    my_uid: i64,
 ) -> Reply {
     let oid = owner_id.to_string();
     let offset = page.saturating_mul(PAGE_SIZE).to_string();
@@ -441,7 +643,7 @@ fn browse_playlists(
         .map_err(|e| e.message(caps.lang))?;
     let total = resp["count"].as_u64().unwrap_or(0);
     let rows = resp["items"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let items: Vec<Value> = rows.iter().filter_map(|v| playlist_item(v, caps, allow, force_album)).collect();
+    let items: Vec<Value> = rows.iter().filter_map(|v| playlist_item(v, caps, allow, force_album, Some(my_uid))).collect();
     let more = !rows.is_empty() && u64::from(page.saturating_add(1).saturating_mul(PAGE_SIZE)) < total;
     let next = more.then(|| (page + 1).to_string());
     let mut reply = json!({"items": items, "layout": "grid", "next_cursor": next});
@@ -461,10 +663,12 @@ fn browse_recommendations(
     page: u32,
     caps: Caps,
     allow: &HostAllowlist,
+    sequential: bool,
 ) -> Reply {
     let offset = page.saturating_mul(PAGE_SIZE).to_string();
     let count = PAGE_SIZE.to_string();
     let uid_s = user_id.to_string();
+    let my_keys = client.my_track_keys(user_id);
     let mut params = vec![("offset", offset.as_str()), ("count", count.as_str())];
     if let Some(target) = target_audio {
         params.push(("target_audio", target));
@@ -473,7 +677,10 @@ fn browse_recommendations(
     }
     let resp = client.call("audio.getRecommendations", &params).map_err(|e| e.message(caps.lang))?;
     let rows = resp["items"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let items: Vec<Value> = rows.iter().filter_map(|v| track_item(v, caps, allow, None, None, None)).collect();
+    let items: Vec<Value> = rows
+        .iter()
+        .filter_map(|v| track_item(v, caps, allow, membership(v, my_keys.as_ref()), None, None, sequential))
+        .collect();
     let more = rows.len() >= PAGE_SIZE as usize;
     let next = more.then(|| (page + 1).to_string());
     let mut reply = json!({"items": items, "next_cursor": next});
@@ -483,37 +690,44 @@ fn browse_recommendations(
     Ok(reply)
 }
 
-fn detail(client: &mut VkClient, id: &str, page: u32, caps: Caps, allow: &HostAllowlist) -> Reply {
+fn detail(client: &mut VkClient, id: &str, page: u32, caps: Caps, allow: &HostAllowlist, sequential: bool) -> Reply {
     if let Some(tab) = id.strip_prefix("tab:") {
-        return browse(client, tab, page, caps, allow);
+        return browse(client, tab, page, caps, allow, sequential);
     }
     if let Some(rest) = id.strip_prefix("find:") {
         let (kind, term) = rest.split_once(':').ok_or("Invalid search link.")?;
-        return search_kind(client, kind, term, page, caps, allow);
+        return search_kind(client, kind, term, page, caps, allow, sequential);
     }
     if let Some(artist_id) = id.strip_prefix("songs:").filter(|s| valid_artist_id(s)) {
-        return artist_tracks(client, artist_id, page, caps, allow);
+        return artist_tracks(client, artist_id, page, caps, allow, sequential);
     }
     if let Some(artist_id) = id.strip_prefix("records:").filter(|s| valid_artist_id(s)) {
         return artist_albums(client, artist_id, page, caps, allow);
     }
     if let Some(owner_str) = id.strip_prefix("owner:") {
         let owner_id = owner_str.parse::<i64>().map_err(|_| "Invalid owner ID.")?;
-        return browse_tracks(client, owner_id, None, None, page, caps, allow, false);
+        let my_uid = client.ensure_user_id().ok();
+        if my_uid == Some(owner_id) {
+            return browse_tracks(client, owner_id, None, None, page, caps, allow, TrackLikeMode::AllLiked, sequential);
+        }
+        let my_keys = my_uid.and_then(|u| client.my_track_keys(u));
+        return browse_tracks(client, owner_id, None, None, page, caps, allow, TrackLikeMode::Check(my_keys.as_ref()), sequential);
     }
     if let Some(pl) = VkPlaylistId::parse_item_id(id) {
-        return playlist_detail(client, &pl, page, caps, allow);
+        return playlist_detail(client, &pl, page, caps, allow, sequential);
     }
     if let Some(track) = VkTrackId::parse_item_id(id) {
-        return track_detail(client, &track, caps, allow);
+        return track_detail(client, &track, caps, allow, sequential);
     }
     if let Some(artist_id) = id.strip_prefix("artist:").filter(|s| valid_artist_id(s)) {
-        return artist_detail(client, artist_id, page, caps, allow);
+        return artist_detail(client, artist_id, page, caps, allow, sequential);
     }
     Err("Unknown item ID.".into())
 }
 
-fn playlist_detail(client: &mut VkClient, pl: &VkPlaylistId, page: u32, caps: Caps, allow: &HostAllowlist) -> Reply {
+fn playlist_detail(client: &mut VkClient, pl: &VkPlaylistId, page: u32, caps: Caps, allow: &HostAllowlist, sequential: bool) -> Reply {
+    let my_uid = client.ensure_user_id().ok();
+    let my_keys = my_uid.and_then(|u| client.my_track_keys(u));
     let oid = pl.owner_id.to_string();
     let pid = pl.id.to_string();
     let mut info_params = vec![("owner_id", oid.as_str()), ("playlist_id", pid.as_str())];
@@ -521,7 +735,15 @@ fn playlist_detail(client: &mut VkClient, pl: &VkPlaylistId, page: u32, caps: Ca
         info_params.push(("access_key", k.as_str()));
     }
     let meta = client.call("audio.getPlaylistById", &info_params).ok();
-    let pl_obj = meta.as_ref().and_then(|v| if v["playlist"].is_object() { Some(&v["playlist"]) } else if v["id"].is_number() { Some(v) } else { None });
+    let pl_obj = meta.as_ref().and_then(|v| {
+        if v["playlist"].is_object() {
+            Some(&v["playlist"])
+        } else if v["id"].is_number() {
+            Some(v)
+        } else {
+            None
+        }
+    });
 
     let title = pl_obj.and_then(|v| v["title"].as_str()).map(clean).unwrap_or_default();
     let artwork = pl_obj.and_then(|v| mapping::extract_artwork(v, allow));
@@ -532,19 +754,28 @@ fn playlist_detail(client: &mut VkClient, pl: &VkPlaylistId, page: u32, caps: Ca
             .map(|arr| arr.iter().filter_map(|a| a["name"].as_str().map(clean)).collect::<Vec<_>>().join(", "))
             .filter(|s| !s.is_empty())
     });
-    let uid = client.session.user_id.unwrap_or(0);
-    let owned = pl.owner_id == uid;
     let override_meta = (!title.is_empty()).then_some(AlbumHeading {
         title: title.as_str(),
         artwork: artwork.as_deref(),
         year,
         artist: album_artist.as_deref(),
     });
-    let mut reply = browse_tracks(client, pl.owner_id, Some(pl), override_meta, page, caps, allow, owned)?;
+    // NEVER mark tracks in a user's own playlist as `liked: true` blindly — check actual My Music membership.
+    let mut reply = browse_tracks(
+        client,
+        pl.owner_id,
+        Some(pl),
+        override_meta,
+        page,
+        caps,
+        allow,
+        TrackLikeMode::Check(my_keys.as_ref()),
+        sequential,
+    )?;
     if page == 0
         && caps.links
         && let Some(obj) = pl_obj
-        && let Some(item) = playlist_item(obj, caps, allow, Some(pl.is_album))
+        && let Some(item) = playlist_item(obj, caps, allow, Some(pl.is_album), my_uid)
     {
         let mut heading = json!({"title": item["title"]});
         if item["subtitle"].is_string() {
@@ -563,31 +794,31 @@ fn playlist_detail(client: &mut VkClient, pl: &VkPlaylistId, page: u32, caps: Ca
     Ok(reply)
 }
 
-fn artist_detail(client: &mut VkClient, artist_id: &str, page: u32, caps: Caps, allow: &HostAllowlist) -> Reply {
+fn artist_detail(client: &mut VkClient, artist_id: &str, page: u32, caps: Caps, allow: &HostAllowlist, sequential: bool) -> Reply {
     if page > 0 {
-        return artist_tracks(client, artist_id, page, caps, allow);
+        return artist_tracks(client, artist_id, page, caps, allow, sequential);
     }
+    let my_uid = client.ensure_user_id().ok();
+    let my_keys = my_uid.and_then(|u| client.my_track_keys(u));
     let artist_resp = client.call("audio.getArtistById", &[("artist_id", artist_id)]).ok();
     let tracks_resp = client.call("audio.getAudiosByArtist", &[("artist_id", artist_id), ("offset", "0"), ("count", "10")]).ok();
     let albums_resp = client.call("audio.getAlbumsByArtist", &[("artist_id", artist_id), ("offset", "0"), ("count", "10")]).ok();
 
     let mut p = Page::default();
-    if let Some(ref a) = artist_resp
-        && let Some(mut item) = artist_item(a, allow)
-        && caps.links
-    {
-        let mut heading = json!({"title": item["title"]});
-        if item["artwork"].is_string() {
-            heading["artwork"] = item["artwork"].clone();
-        }
-        p.heading(
-            heading["title"].as_str().unwrap_or_default(),
-            None,
-            heading["artwork"].as_str(),
-        );
-        if caps.subject {
-            item["open"] = json!(false);
-            p.subject(item);
+    if let Some(ref raw) = artist_resp {
+        let a = if raw["artist"].is_object() { &raw["artist"] } else { raw };
+        if let Some(mut item) = artist_item(a, allow)
+            && caps.links
+        {
+            p.heading(
+                item["title"].as_str().unwrap_or_default(),
+                None,
+                item["artwork"].as_str(),
+            );
+            if caps.subject {
+                item["open"] = json!(false);
+                p.subject(item);
+            }
         }
     }
     if let Some(ref tr) = tracks_resp {
@@ -595,7 +826,7 @@ fn artist_detail(client: &mut VkClient, artist_id: &str, page: u32, caps: Caps, 
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|v| track_item(v, caps, allow, None, None, None))
+            .filter_map(|v| track_item(v, caps, allow, membership(v, my_keys.as_ref()), None, None, sequential))
             .collect();
         if !rows.is_empty() {
             let label = caps.lang.text("Популярные треки", "Popular tracks");
@@ -610,7 +841,7 @@ fn artist_detail(client: &mut VkClient, artist_id: &str, page: u32, caps: Caps, 
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|v| playlist_item(v, caps, allow, Some(true)))
+            .filter_map(|v| playlist_item(v, caps, allow, Some(true), my_uid))
             .collect();
         if !rows.is_empty() {
             let label = caps.lang.text("Релизы", "Releases");
@@ -627,7 +858,8 @@ fn artist_detail(client: &mut VkClient, artist_id: &str, page: u32, caps: Caps, 
     Ok(reply)
 }
 
-fn artist_tracks(client: &mut VkClient, artist_id: &str, page: u32, caps: Caps, allow: &HostAllowlist) -> Reply {
+fn artist_tracks(client: &mut VkClient, artist_id: &str, page: u32, caps: Caps, allow: &HostAllowlist, sequential: bool) -> Reply {
+    let my_keys = client.ensure_user_id().ok().and_then(|u| client.my_track_keys(u));
     let offset = page.saturating_mul(PAGE_SIZE).to_string();
     let count = PAGE_SIZE.to_string();
     let resp = client
@@ -635,7 +867,10 @@ fn artist_tracks(client: &mut VkClient, artist_id: &str, page: u32, caps: Caps, 
         .map_err(|e| e.message(caps.lang))?;
     let total = resp["count"].as_u64().unwrap_or(0);
     let rows = resp["items"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let items: Vec<Value> = rows.iter().filter_map(|v| track_item(v, caps, allow, None, None, None)).collect();
+    let items: Vec<Value> = rows
+        .iter()
+        .filter_map(|v| track_item(v, caps, allow, membership(v, my_keys.as_ref()), None, None, sequential))
+        .collect();
     let more = !rows.is_empty() && u64::from(page.saturating_add(1).saturating_mul(PAGE_SIZE)) < total;
     let mut reply = json!({"items": items, "next_cursor": more.then(|| (page + 1).to_string())});
     if caps.action_labels {
@@ -645,6 +880,7 @@ fn artist_tracks(client: &mut VkClient, artist_id: &str, page: u32, caps: Caps, 
 }
 
 fn artist_albums(client: &mut VkClient, artist_id: &str, page: u32, caps: Caps, allow: &HostAllowlist) -> Reply {
+    let my_uid = client.ensure_user_id().ok();
     let offset = page.saturating_mul(PAGE_SIZE).to_string();
     let count = PAGE_SIZE.to_string();
     let resp = client
@@ -652,7 +888,7 @@ fn artist_albums(client: &mut VkClient, artist_id: &str, page: u32, caps: Caps, 
         .map_err(|e| e.message(caps.lang))?;
     let total = resp["count"].as_u64().unwrap_or(0);
     let rows = resp["items"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let items: Vec<Value> = rows.iter().filter_map(|v| playlist_item(v, caps, allow, Some(true))).collect();
+    let items: Vec<Value> = rows.iter().filter_map(|v| playlist_item(v, caps, allow, Some(true), my_uid)).collect();
     let more = !rows.is_empty() && u64::from(page.saturating_add(1).saturating_mul(PAGE_SIZE)) < total;
     let mut reply = json!({"items": items, "layout": "grid", "next_cursor": more.then(|| (page + 1).to_string())});
     if caps.action_labels {
@@ -661,11 +897,13 @@ fn artist_albums(client: &mut VkClient, artist_id: &str, page: u32, caps: Caps, 
     Ok(reply)
 }
 
-fn track_detail(client: &mut VkClient, tid: &VkTrackId, caps: Caps, allow: &HostAllowlist) -> Reply {
+fn track_detail(client: &mut VkClient, tid: &VkTrackId, caps: Caps, allow: &HostAllowlist, sequential: bool) -> Reply {
+    let my_keys = client.ensure_user_id().ok().and_then(|u| client.my_track_keys(u));
     let pair = tid.to_vk_param();
     let resp = client.call("audio.getById", &[("audios", &pair)]).map_err(|e| e.message(caps.lang))?;
     let raw = resp.as_array().and_then(|arr| arr.first()).ok_or_else(|| VkError::NotFound.message(caps.lang))?;
-    let mut item = track_item(raw, caps, allow, None, None, None).ok_or_else(|| VkError::NotFound.message(caps.lang))?;
+    let mut item = track_item(raw, caps, allow, membership(raw, my_keys.as_ref()), None, None, sequential)
+        .ok_or_else(|| VkError::NotFound.message(caps.lang))?;
     item["open"] = json!(false);
 
     let mut p = Page::default();
@@ -693,7 +931,7 @@ fn track_detail(client: &mut VkClient, tid: &VkTrackId, caps: Caps, allow: &Host
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|v| track_item(v, caps, allow, None, None, None))
+            .filter_map(|v| track_item(v, caps, allow, membership(v, my_keys.as_ref()), None, None, sequential))
             .collect();
         if !rows.is_empty() {
             p.section(caps.lang.text("Похожие треки", "Similar tracks"), Layout::Rows, rows);
@@ -707,34 +945,42 @@ fn track_detail(client: &mut VkClient, tid: &VkTrackId, caps: Caps, allow: &Host
     Ok(reply)
 }
 
-fn search(client: &mut VkClient, query: &str, page: u32, caps: Caps, allow: &HostAllowlist) -> Reply {
+fn search(client: &mut VkClient, query: &str, page: u32, caps: Caps, allow: &HostAllowlist, sequential: bool) -> Reply {
     if query.is_empty() || query.chars().count() > 512 || query.chars().any(char::is_control) {
         return Ok(json!({"items": [], "next_cursor": null}));
     }
     if query == "collection:" && caps.links {
-        return search_collection(client, page, caps, allow);
+        return search_collection(client, page, caps, allow, sequential);
     }
     if let Some(target) = parse_link_or_id(query) {
         return match target {
-            LinkTarget::Track(tid) => track_detail(client, &tid, caps, allow),
-            LinkTarget::Playlist(pl) => playlist_detail(client, &pl, page, caps, allow),
-            LinkTarget::Artist(aid) => artist_detail(client, &aid, page, caps, allow),
-            LinkTarget::OwnerLibrary(oid) => browse_tracks(client, oid, None, None, page, caps, allow, false),
+            LinkTarget::Track(tid) => track_detail(client, &tid, caps, allow, sequential),
+            LinkTarget::Playlist(pl) => playlist_detail(client, &pl, page, caps, allow, sequential),
+            LinkTarget::Artist(aid) => artist_detail(client, &aid, page, caps, allow, sequential),
+            LinkTarget::OwnerLibrary(oid) => {
+                let my_uid = client.ensure_user_id().ok();
+                if my_uid == Some(oid) {
+                    browse_tracks(client, oid, None, None, page, caps, allow, TrackLikeMode::AllLiked, sequential)
+                } else {
+                    let my_keys = my_uid.and_then(|u| client.my_track_keys(u));
+                    browse_tracks(client, oid, None, None, page, caps, allow, TrackLikeMode::Check(my_keys.as_ref()), sequential)
+                }
+            }
         };
     }
     let prefixes = ["track:", "artist:", "album:", "playlist:", "lyrics:"];
     if let Some((prefix, rest)) = query.split_once(':')
         && prefixes.contains(&format!("{prefix}:").as_str())
     {
-        return search_kind(client, prefix, rest.trim(), page, caps, allow);
+        return search_kind(client, prefix, rest.trim(), page, caps, allow, sequential);
     }
     if caps.links && page == 0 {
-        return search_mixed(client, query, caps, allow);
+        return search_mixed(client, query, caps, allow, sequential);
     }
-    search_kind(client, "track", query, page, caps, allow)
+    search_kind(client, "track", query, page, caps, allow, sequential)
 }
 
-fn search_collection(client: &mut VkClient, page: u32, caps: Caps, allow: &HostAllowlist) -> Reply {
+fn search_collection(client: &mut VkClient, page: u32, caps: Caps, allow: &HostAllowlist, sequential: bool) -> Reply {
     let uid = client.ensure_user_id().map_err(|e| e.message(caps.lang))?;
     if page == 0 {
         let mut p = Page::default();
@@ -743,7 +989,7 @@ fn search_collection(client: &mut VkClient, page: u32, caps: Caps, allow: &HostA
             let mut albums = Vec::new();
             let mut playlists = Vec::new();
             for row in resp["items"].as_array().into_iter().flatten() {
-                if let Some(item) = playlist_item(row, caps, allow, None) {
+                if let Some(item) = playlist_item(row, caps, allow, None, Some(uid)) {
                     if item["kind"] == "album" {
                         albums.push(item);
                     } else {
@@ -759,7 +1005,7 @@ fn search_collection(client: &mut VkClient, page: u32, caps: Caps, allow: &HostA
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter_map(|v| track_item(v, caps, allow, Some(true), None, None))
+                .filter_map(|v| track_item(v, caps, allow, Some(true), None, None, sequential))
                 .collect();
             p.section(caps.lang.text("Мои треки", "My tracks"), Layout::Rows, tracks);
         }
@@ -772,7 +1018,9 @@ fn search_collection(client: &mut VkClient, page: u32, caps: Caps, allow: &HostA
     Ok(json!({"items": [], "next_cursor": null}))
 }
 
-fn search_mixed(client: &mut VkClient, query: &str, caps: Caps, allow: &HostAllowlist) -> Reply {
+fn search_mixed(client: &mut VkClient, query: &str, caps: Caps, allow: &HostAllowlist, sequential: bool) -> Reply {
+    let my_uid = client.ensure_user_id().ok();
+    let my_keys = my_uid.and_then(|u| client.my_track_keys(u));
     let mut p = Page::default();
     let short_link = |kind: &str| {
         let id = format!("find:{kind}:{query}");
@@ -783,7 +1031,7 @@ fn search_mixed(client: &mut VkClient, query: &str, caps: Caps, allow: &HostAllo
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|v| track_item(v, caps, allow, None, None, None))
+            .filter_map(|v| track_item(v, caps, allow, membership(v, my_keys.as_ref()), None, None, sequential))
             .collect();
         if !items.is_empty() {
             let label = caps.lang.text("Треки", "Tracks");
@@ -798,7 +1046,7 @@ fn search_mixed(client: &mut VkClient, query: &str, caps: Caps, allow: &HostAllo
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|v| playlist_item(v, caps, allow, Some(true)))
+            .filter_map(|v| playlist_item(v, caps, allow, Some(true), my_uid))
             .collect();
         if !items.is_empty() {
             let label = caps.lang.text("Альбомы", "Albums");
@@ -828,7 +1076,7 @@ fn search_mixed(client: &mut VkClient, query: &str, caps: Caps, allow: &HostAllo
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|v| playlist_item(v, caps, allow, Some(false)))
+            .filter_map(|v| playlist_item(v, caps, allow, Some(false), my_uid))
             .collect();
         if !items.is_empty() {
             let label = caps.lang.text("Плейлисты", "Playlists");
@@ -845,7 +1093,15 @@ fn search_mixed(client: &mut VkClient, query: &str, caps: Caps, allow: &HostAllo
     Ok(reply)
 }
 
-fn search_kind(client: &mut VkClient, kind: &str, term: &str, page: u32, caps: Caps, allow: &HostAllowlist) -> Reply {
+fn search_kind(
+    client: &mut VkClient,
+    kind: &str,
+    term: &str,
+    page: u32,
+    caps: Caps,
+    allow: &HostAllowlist,
+    sequential: bool,
+) -> Reply {
     if term.is_empty() {
         let mut reply = json!({"items": [], "next_cursor": null});
         if caps.categories {
@@ -854,6 +1110,12 @@ fn search_kind(client: &mut VkClient, kind: &str, term: &str, page: u32, caps: C
         }
         return Ok(reply);
     }
+    let my_uid = client.ensure_user_id().ok();
+    let my_keys = if matches!(kind, "track" | "lyrics") {
+        my_uid.and_then(|u| client.my_track_keys(u))
+    } else {
+        None
+    };
     let offset = page.saturating_mul(PAGE_SIZE).to_string();
     let count = PAGE_SIZE.to_string();
     let (method, grid, params): (&str, bool, Vec<(&str, &str)>) = match kind {
@@ -870,10 +1132,10 @@ fn search_kind(client: &mut VkClient, kind: &str, term: &str, page: u32, caps: C
     let items: Vec<Value> = rows
         .iter()
         .filter_map(|v| match kind {
-            "album" => playlist_item(v, caps, allow, Some(true)),
-            "playlist" => playlist_item(v, caps, allow, Some(false)),
+            "album" => playlist_item(v, caps, allow, Some(true), my_uid),
+            "playlist" => playlist_item(v, caps, allow, Some(false), my_uid),
             "artist" => artist_item(v, allow),
-            _ => track_item(v, caps, allow, None, None, None),
+            _ => track_item(v, caps, allow, membership(v, my_keys.as_ref()), None, None, sequential),
         })
         .collect();
     let more = !rows.is_empty() && u64::from(page.saturating_add(1).saturating_mul(PAGE_SIZE)) < total;
@@ -891,7 +1153,7 @@ fn search_kind(client: &mut VkClient, kind: &str, term: &str, page: u32, caps: C
     Ok(reply)
 }
 
-fn playback_metadata(params: &Value) -> Reply {
+fn playback_metadata(params: &Value, sequential: bool) -> Reply {
     let caps = Caps::from_params(params);
     let allow = HostAllowlist::global();
     let ids = params["ids"].as_array().ok_or("Missing track IDs.")?;
@@ -916,7 +1178,7 @@ fn playback_metadata(params: &Value) -> Reply {
         };
         let found = rows.iter().find(|r| r["owner_id"].as_i64() == Some(tid.owner_id) && r["id"].as_u64() == Some(tid.id));
         if let Some(raw) = found
-            && let Some(meta) = stream_metadata(raw, caps, allow, liked)
+            && let Some(meta) = stream_metadata(raw, caps, allow, liked, sequential)
         {
             let mut row = json!({"stream": meta});
             if !caps.stream_details {
@@ -930,7 +1192,7 @@ fn playback_metadata(params: &Value) -> Reply {
     Ok(Value::Array(out))
 }
 
-fn playback_resolve(params: &Value, settings: &Value) -> Reply {
+fn playback_resolve(params: &Value, sequential: bool) -> Reply {
     let caps = Caps::from_params(params);
     let allow = HostAllowlist::global();
     let id_str = params["id"].as_str().ok_or("Missing track ID.")?;
@@ -958,16 +1220,11 @@ fn playback_resolve(params: &Value, settings: &Value) -> Reply {
         };
         return Err(msg);
     }
-    let Some(mut meta) = stream_metadata(raw, caps, allow, None) else {
+    let Some(mut meta) = stream_metadata(raw, caps, allow, None, sequential) else {
         return Ok(json!({"unavailable": true}));
     };
-    let should_probe = settings["probe-range"].as_bool().unwrap_or(true);
-    let seekable = should_probe && api::probe_seekable(&url, client.session.user_agent(), allow);
     meta["url"] = json!(url);
     meta["extension"] = json!(ext);
-    if !seekable {
-        meta["sequential"] = json!(true);
-    }
     let mut reply = json!({"stream": meta});
     if !caps.stream_details {
         strip_stream_details(&mut reply);
@@ -975,7 +1232,7 @@ fn playback_resolve(params: &Value, settings: &Value) -> Reply {
     Ok(reply)
 }
 
-fn radio_next(params: &Value) -> Reply {
+fn radio_next(params: &Value, sequential: bool) -> Reply {
     let caps = Caps::from_params(params);
     let allow = HostAllowlist::global();
     let cursor = params["cursor"].as_str().ok_or("Missing radio cursor.")?;
@@ -1018,7 +1275,7 @@ fn radio_next(params: &Value) -> Reply {
         consumed += 1;
         if let Some(tid) = mapping::track_id_from_value(raw)
             && raw["content_restricted"].as_u64().is_none_or(|c| c == 0)
-            && let Some(meta) = stream_metadata(raw, caps, allow, None)
+            && let Some(meta) = stream_metadata(raw, caps, allow, None, sequential)
         {
             items.push(json!({"id": tid.to_item_id(), "stream": meta}));
             if items.len() >= emit_limit {

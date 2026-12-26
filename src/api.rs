@@ -2,8 +2,8 @@
 
 use crate::credentials::{self, Auth, Session};
 use crate::locale::Lang;
-use crate::mapping::{HostAllowlist, url_host, valid_https_url};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::io::Read;
 use std::time::Duration;
 use ureq::Agent;
@@ -14,7 +14,7 @@ const WEB_API_VERSION: &str = "5.293";
 const DIRECT_API_VERSION: &str = "5.199";
 const MAX_BODY: usize = 2 * 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const MY_TRACKS_CACHE_LIMIT: u64 = 1000;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum VkError {
@@ -279,49 +279,27 @@ impl VkClient {
             resp["status"].as_str().map(|s| s == "active" || s == "trial")
         })
     }
-}
 
-/// Probe a resolved audio URL for HTTP 206 Range + strong ETag support.
-/// Follows up to 3 redirects only to hosts allowed by `plugin.json`.
-pub fn probe_seekable(url: &str, user_agent: &str, allow: &HostAllowlist) -> bool {
-    let mut current = url.to_owned();
-    for _ in 0..=3 {
-        if !valid_https_url(&current) {
-            return false;
+    /// Return exact `(owner_id, id)` set of the user's "My Music" library when small enough to fetch cleanly.
+    /// Returns `None` if unavailable or larger than `MY_TRACKS_CACHE_LIMIT`, so callers leave `liked` unknown
+    /// instead of displaying false-positive hearts.
+    pub fn my_track_keys(&mut self, uid: i64) -> Option<HashSet<(i64, u64)>> {
+        let uid_s = uid.to_string();
+        let limit_s = MY_TRACKS_CACHE_LIMIT.to_string();
+        let resp = self
+            .call("audio.get", &[("owner_id", &uid_s), ("count", &limit_s), ("offset", "0")])
+            .ok()?;
+        let total = resp["count"].as_u64().unwrap_or(0);
+        if total > MY_TRACKS_CACHE_LIMIT {
+            return None;
         }
-        let Some(host) = url_host(&current) else { return false };
-        if !allow.allows_audio_redirect(host) {
-            return false;
+        let items = resp["items"].as_array()?;
+        let mut keys = HashSet::with_capacity(items.len());
+        for item in items {
+            if let (Some(owner_id), Some(id)) = (item["owner_id"].as_i64(), item["id"].as_u64()) {
+                keys.insert((owner_id, id));
+            }
         }
-        let Ok(response) = agent(PROBE_TIMEOUT, 0)
-            .get(&current)
-            .header("User-Agent", user_agent)
-            .header("Range", "bytes=0-0")
-            .call()
-        else {
-            return false;
-        };
-        let status = response.status().as_u16();
-        if matches!(status, 301 | 302 | 303 | 307 | 308) {
-            let Some(loc) = response.headers().get("location").and_then(|v| v.to_str().ok()) else {
-                return false;
-            };
-            current = loc.to_owned();
-            continue;
-        }
-        if status != 206 {
-            return false;
-        }
-        let has_range = response.headers().get("content-range").is_some();
-        let strong_etag = response
-            .headers()
-            .get("etag")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|tag| {
-                let t = tag.trim();
-                t.starts_with('"') && t.ends_with('"') && t.len() >= 2
-            });
-        return has_range && strong_etag;
+        Some(keys)
     }
-    false
 }

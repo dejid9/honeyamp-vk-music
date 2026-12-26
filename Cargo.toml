@@ -1,6 +1,6 @@
 [package]
 name = "honeyamp-vk-music"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/dejid9/honeyamp-vk-music"
@@ -20,7 +20,9 @@ serde_json = "1"
 ureq = { version = "~3.5.2", default-features = false, features = ["rustls"] }
 
 [target.'cfg(windows)'.dependencies]
+tao = "0.32"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
+wry = "0.50"
 
 [dev-dependencies]
 honeyamp-plugins = { git = "https://github.com/archhaze24/honeyamp", rev = "46ce5377fa3d7d0e5ed208b5585a786c37445ed4" }

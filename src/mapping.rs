@@ -357,22 +357,23 @@ pub fn extract_artwork(v: &Value, allow: &HostAllowlist) -> Option<String> {
     None
 }
 
-/// Convert VK `url` (direct `.mp3` or standard HLS `index.m3u8`) into a direct playable HTTPS URL.
+/// Resolve a direct playable MP3 HTTPS URL from a VK track object.
+/// Always stays deterministic on `"mp3"` so `metadata` and `resolve` never trigger
+/// honeyamp's `"stream format changed"` check.
 pub fn resolve_audio_url(track: &Value) -> Option<(String, &'static str)> {
     if let Some(raw) = track["url"].as_str().filter(|s| !s.is_empty())
         && let Some(normalized) = normalize_audio_url(raw)
+        && normalized.1 == "mp3"
     {
         return Some(normalized);
     }
     if let Some(streams) = track["audio_streams"].as_array() {
-        for pref in ["mp3", "aac", "aac_low"] {
-            for stream in streams {
-                if stream["type"].as_str() == Some(pref)
-                    && let Some(url) = stream["url"].as_str().filter(|u| valid_https_url(u))
-                    && let Some(ext) = extension_from_url(url)
-                {
-                    return Some((url.to_owned(), ext));
-                }
+        for stream in streams {
+            if stream["type"].as_str() == Some("mp3")
+                && let Some(url) = stream["url"].as_str().filter(|u| valid_https_url(u))
+                && extension_from_url(url) == Some("mp3")
+            {
+                return Some((url.to_owned(), "mp3"));
             }
         }
     }
@@ -475,7 +476,13 @@ pub fn track_id_from_value(v: &Value) -> Option<VkTrackId> {
     Some(VkTrackId { owner_id, id, access_key })
 }
 
-pub fn stream_metadata(track: &Value, caps: Caps, allow: &HostAllowlist, liked: Option<bool>) -> Option<Value> {
+pub fn stream_metadata(
+    track: &Value,
+    caps: Caps,
+    allow: &HostAllowlist,
+    liked: Option<bool>,
+    sequential: bool,
+) -> Option<Value> {
     let title = track_title(track);
     if title.is_empty() {
         return None;
@@ -488,14 +495,16 @@ pub fn stream_metadata(track: &Value, caps: Caps, allow: &HostAllowlist, liked: 
     }
     let album_title = clean(track["album"]["title"].as_str().unwrap_or_default());
     let album = if album_title.is_empty() { title.clone() } else { album_title };
-    let ext = resolve_audio_url(track).map_or("mp3", |(_, e)| e);
     let mut meta = json!({
         "title": title,
         "artist": artist,
         "album": album,
         "duration_ms": duration_ms,
-        "extension": ext
+        "extension": "mp3"
     });
+    if sequential {
+        meta["sequential"] = json!(true);
+    }
     if caps.stream_details {
         if let Some(url) = extract_artwork(track, allow) {
             meta["artwork"] = json!(url);
@@ -540,6 +549,7 @@ pub fn track_item(
     liked: Option<bool>,
     position: Option<u16>,
     album_override: Option<AlbumOverride<'_>>,
+    sequential: bool,
 ) -> Option<Value> {
     let tid = track_id_from_value(track)?;
     let title = track_title(track);
@@ -597,7 +607,7 @@ pub fn track_item(
     }
     if caps.queue_metadata
         && can_play
-        && let Some(mut meta) = stream_metadata(track, caps, allow, liked)
+        && let Some(mut meta) = stream_metadata(track, caps, allow, liked, sequential)
     {
         if let Some(alb) = album_override {
             meta["album_id"] = json!(alb.id);
@@ -624,7 +634,13 @@ pub fn track_item(
     Some(item)
 }
 
-pub fn playlist_item(pl: &Value, caps: Caps, allow: &HostAllowlist, force_album: Option<bool>) -> Option<Value> {
+pub fn playlist_item(
+    pl: &Value,
+    caps: Caps,
+    allow: &HostAllowlist,
+    force_album: Option<bool>,
+    my_uid: Option<i64>,
+) -> Option<Value> {
     let owner_id = pl["owner_id"].as_i64()?;
     let id = pl["id"].as_u64().filter(|n| *n > 0)?;
     let title = clean(pl["title"].as_str().unwrap_or_default());
@@ -650,7 +666,8 @@ pub fn playlist_item(pl: &Value, caps: Caps, allow: &HostAllowlist, force_album:
         parts.push(tracks_count(count, caps.lang));
     }
     let subtitle = parts.join(" · ").chars().take(512).collect::<String>();
-    let liked = pl["is_following"].as_bool();
+    let owned_by_me = my_uid.is_some_and(|u| u == owner_id);
+    let liked = if owned_by_me { None } else { pl["is_following"].as_bool() };
     let mut item = json!({
         "id": pid.to_item_id(),
         "kind": if is_album { "album" } else { "playlist" },
@@ -665,7 +682,11 @@ pub fn playlist_item(pl: &Value, caps: Caps, allow: &HostAllowlist, force_album:
         item["liked"] = json!(is_liked);
     }
     if caps.item_actions {
-        item["actions"] = like_actions(liked == Some(true));
+        if owned_by_me {
+            item["actions"] = json!([]);
+        } else {
+            item["actions"] = like_actions(liked == Some(true));
+        }
     }
     Some(item)
 }

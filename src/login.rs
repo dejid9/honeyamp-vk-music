@@ -32,7 +32,8 @@ fn open_browser(url: &str) -> Result<(), String> {
     let mut cmd = std::process::Command::new("/usr/bin/open");
     #[cfg(target_os = "windows")]
     let mut cmd = {
-        let mut c = std::process::Command::new("rundll32.exe");
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+        let mut c = std::process::Command::new(format!("{root}\\System32\\rundll32.exe"));
         c.arg("url.dll,FileProtocolHandler");
         c
     };
