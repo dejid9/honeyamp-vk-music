@@ -10,9 +10,14 @@ pub const WEB_API_VERSION: &str = "5.293";
 pub const WEB_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 
+pub const SESSION_COOKIE_KEYS: &[&str] = &["remixsid", "p", "l", "remixnsid"];
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum VkError {
     NotSignedIn,
+    NetworkDisabled,
+    CredentialStoreUnavailable,
+    QuotaExceeded,
     AuthExpired,
     RateLimited(Option<u64>),
     Captcha,
@@ -24,12 +29,37 @@ pub enum VkError {
 }
 
 impl VkError {
+    pub fn from_host_error(error: &Value) -> Self {
+        match error["code"].as_str() {
+            Some("sign_in_required") => Self::NotSignedIn,
+            Some("network_disabled") => Self::NetworkDisabled,
+            Some("credential_store_unavailable") => Self::CredentialStoreUnavailable,
+            Some("quota_exceeded") => Self::QuotaExceeded,
+            _ => Self::Network,
+        }
+    }
+
     pub fn message(self, lang: Lang) -> String {
         match self {
             Self::NotSignedIn => lang
+                .text("Войдите в ВК Музыку.", "Sign in to VK Music.")
+                .into(),
+            Self::NetworkDisabled => lang
                 .text(
-                    "Войдите в ВК Музыку: :plugin dejid9.vk-music login.",
-                    "Sign in to VK Music: :plugin dejid9.vk-music login.",
+                    "Включите доступ к сети в настройках honeyamp для работы ВК Музыки.",
+                    "Turn on network access in Settings to use VK Music.",
+                )
+                .into(),
+            Self::CredentialStoreUnavailable => lang
+                .text(
+                    "Разблокируйте системное хранилище паролей и повторите попытку.",
+                    "Unlock the system credential store and try again.",
+                )
+                .into(),
+            Self::QuotaExceeded => lang
+                .text(
+                    "Сохранённая сессия слишком велика. Выйдите из аккаунта и проверьте значения.",
+                    "The saved session is too large. Sign out and check the values.",
                 )
                 .into(),
             Self::AuthExpired => lang
@@ -78,9 +108,26 @@ impl VkError {
     }
 }
 
-/// Build the `http.request` call that exchanges saved VK cookies (`remixsid`, optional `p`/`l`/`remixnsid`)
-/// at `login.vk.ru/?act=web_token` without reading any secret values into Wasm (`read_session` is NOT needed).
-pub fn exchange_token_call(next_state: Value) -> Value {
+pub fn secrets_status_call(next_state: Value) -> Value {
+    json!({
+        "$call": {
+            "method": "secrets.status",
+            "on_error": true,
+            "params": {},
+            "state": next_state
+        }
+    })
+}
+
+/// Build the `http.request` call that exchanges ONLY the saved VK cookie keys reported by
+/// `secrets.status`, avoiding `sign_in_required` when optional cookies (`p`, `l`, `remixnsid`) are absent.
+pub fn exchange_token_call(present_keys: &[String], next_state: Value) -> Value {
+    let mut cookies = Map::new();
+    for key in SESSION_COOKIE_KEYS {
+        if present_keys.iter().any(|k| k == key) {
+            cookies.insert((*key).into(), json!({"secret": key}));
+        }
+    }
     json!({
         "$call": {
             "method": "http.request",
@@ -94,12 +141,7 @@ pub fn exchange_token_call(next_state: Value) -> Value {
                     "Referer": "https://vk.ru/",
                     "User-Agent": WEB_USER_AGENT
                 },
-                "cookies": {
-                    "remixsid": {"secret": "remixsid"},
-                    "p": {"secret": "p"},
-                    "l": {"secret": "l"},
-                    "remixnsid": {"secret": "remixnsid"}
-                },
+                "cookies": Value::Object(cookies),
                 "form": {
                     "version": "1",
                     "app_id": WEB_APP_ID
@@ -175,7 +217,6 @@ pub fn api_call(method: &str, params: &[(&str, &str)], lang: Lang, next_state: V
     })
 }
 
-/// Build an owned representation of a VK API call so continuations can replay it after token refresh.
 pub fn api_spec(method: &str, params: Vec<(String, String)>) -> Value {
     let map: Map<String, Value> = params.into_iter().map(|(k, v)| (k, Value::String(v))).collect();
     json!({"method": method, "params": Value::Object(map)})
@@ -197,14 +238,13 @@ pub fn replay_api_spec(spec: &Value, lang: Lang, next_state: Value) -> Result<Va
     Ok(api_call(method, &owned, lang, next_state))
 }
 
-/// Inspect a `resume` envelope from `http.request` and return either the parsed VK `response`
-/// object or a structured `VkError`. Never echoes raw error bodies or tokens.
+pub fn vk_rows(resp: &Value) -> &[Value] {
+    resp["items"].as_array().or_else(|| resp.as_array()).map(Vec::as_slice).unwrap_or_default()
+}
+
 pub fn unwrap_http_reply(input: &Value) -> Result<Value, VkError> {
     if let Some(err) = input.get("error").filter(|v| v.is_object()) {
-        return Err(match err["code"].as_str() {
-            Some("sign_in_required") => VkError::NotSignedIn,
-            _ => VkError::Network,
-        });
+        return Err(VkError::from_host_error(err));
     }
     let result = &input["result"];
     match result["status"].as_u64() {
@@ -221,13 +261,11 @@ pub fn unwrap_http_reply(input: &Value) -> Result<Value, VkError> {
 
 pub fn unwrap_exchange_reply(input: &Value) -> Result<(String, Option<i64>), VkError> {
     if let Some(err) = input.get("error").filter(|v| v.is_object()) {
-        return Err(match err["code"].as_str() {
-            Some("sign_in_required") => VkError::NotSignedIn,
-            _ => VkError::Network,
-        });
+        return Err(VkError::from_host_error(err));
     }
     let result = &input["result"];
     match result["status"].as_u64() {
+        Some(401) => return Err(VkError::NotSignedIn),
         Some(429) => return Err(VkError::RateLimited(result["retry_after_seconds"].as_u64())),
         Some(200..=299) => (),
         _ => return Err(VkError::AuthExpired),

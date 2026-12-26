@@ -101,7 +101,19 @@ impl VkTrackId {
     }
 
     pub fn parse_item_id(raw: &str) -> Option<Self> {
-        let rest = raw.strip_prefix("track:")?;
+        Self::parse_item_id_with_mode(raw).map(|(id, _)| id)
+    }
+
+    /// Parse a canonical track ID and optional radio mode suffix (`.s` sequential, `.r` seekable).
+    pub fn parse_item_id_with_mode(raw: &str) -> Option<(Self, Option<bool>)> {
+        let (base, sequential) = if let Some(b) = raw.strip_suffix(".s") {
+            (b, Some(true))
+        } else if let Some(b) = raw.strip_suffix(".r") {
+            (b, Some(false))
+        } else {
+            (raw, None)
+        };
+        let rest = base.strip_prefix("track:")?;
         let mut parts = rest.split(':');
         let owner_id = parts.next()?.parse::<i64>().ok()?;
         let id = parts.next()?.parse::<u64>().ok().filter(|n| *n > 0)?;
@@ -113,7 +125,12 @@ impl VkTrackId {
         if parts.next().is_some() {
             return None;
         }
-        Some(Self { owner_id, id, access_key })
+        Some((Self { owner_id, id, access_key }, sequential))
+    }
+
+    pub fn to_radio_item_id(&self, sequential: bool) -> String {
+        let suffix = if sequential { ".s" } else { ".r" };
+        format!("{}{suffix}", self.to_item_id())
     }
 
     pub fn parse_vk_pair(raw: &str) -> Option<Self> {
@@ -282,8 +299,24 @@ pub fn valid_https_url(url: &str) -> bool {
         && url_host(url).is_some()
 }
 
+pub fn is_placeholder_artwork(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    [
+        "audio_placeholder",
+        "music_placeholder",
+        "playlist_placeholder",
+        "audio_thumb_default",
+        "no_cover",
+        "/images/audio",
+        "camera_",
+        "deactivated_",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 fn allowed_artwork_url(raw: &str, allow: &HostAllowlist) -> Option<String> {
-    if !valid_https_url(raw) {
+    if !valid_https_url(raw) || is_placeholder_artwork(raw) {
         return None;
     }
     let host = url_host(raw)?;
@@ -330,8 +363,7 @@ pub fn extract_artwork(v: &Value, allow: &HostAllowlist) -> Option<String> {
         return Some(url);
     }
     if let Some(thumbs) = v["thumbs"].as_array()
-        && let Some(first) = thumbs.first()
-        && let Some(url) = pick_photo_object(first, allow)
+        && let Some(url) = thumbs.iter().find_map(|entry| pick_photo_object(entry, allow))
     {
         return Some(url);
     }
@@ -514,6 +546,35 @@ pub fn stream_metadata(
     Some(meta)
 }
 
+pub fn is_playable_track(track: &Value) -> bool {
+    let restricted = track["content_restricted"].as_u64().is_some_and(|c| c > 0);
+    if restricted {
+        return false;
+    }
+    track["url"].as_str().is_some_and(|u| normalize_audio_url(u).is_some())
+        || resolve_audio_url(track).is_some()
+        || track["is_licensed"].as_bool() == Some(true)
+}
+
+/// Stable 64-bit FNV-1a fingerprint of `(artist, title, duration_s)` to match tracks
+/// that VK cloned under a new `(my_uid, new_id)` when added to My Music.
+pub fn track_fingerprint(track: &Value) -> Option<String> {
+    let title = track_title(track).to_lowercase();
+    let artist = artist_names(track).to_lowercase();
+    let duration = track["duration"].as_u64().filter(|n| *n > 0)?;
+    if title.is_empty() || artist.is_empty() {
+        return None;
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in [artist.as_bytes(), b"\x1f", title.as_bytes(), b"\x1f", duration.to_string().as_bytes()] {
+        for &b in part {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    Some(format!("{hash:016x}"))
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct AlbumOverride<'a> {
     pub id: &'a str,
@@ -521,6 +582,7 @@ pub struct AlbumOverride<'a> {
     pub artwork: Option<&'a str>,
     pub year: Option<u16>,
     pub artist: Option<&'a str>,
+    pub is_album: bool,
 }
 
 pub fn track_item(
@@ -531,6 +593,20 @@ pub fn track_item(
     position: Option<u16>,
     album_override: Option<AlbumOverride<'_>>,
     sequential: bool,
+) -> Option<Value> {
+    track_item_inner(track, caps, allow, liked, position, album_override, sequential, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn track_item_inner(
+    track: &Value,
+    caps: Caps,
+    allow: &HostAllowlist,
+    liked: Option<bool>,
+    position: Option<u16>,
+    album_override: Option<AlbumOverride<'_>>,
+    sequential: bool,
+    include_queue_metadata: bool,
 ) -> Option<Value> {
     let tid = track_id_from_value(track)?;
     let title = track_title(track);
@@ -543,11 +619,7 @@ pub fn track_item(
     if !artist.is_empty() {
         sub_parts.push(artist);
     }
-    let playable = track["url"].as_str().is_some_and(|u| normalize_audio_url(u).is_some())
-        || resolve_audio_url(track).is_some()
-        || track["is_licensed"].as_bool() == Some(true);
-    let restricted = track["content_restricted"].as_u64().is_some_and(|c| c > 0);
-    let can_play = playable && !restricted;
+    let can_play = is_playable_track(track);
     if !can_play {
         sub_parts.insert(0, caps.lang.text("Недоступно", "Unavailable").into());
     }
@@ -563,7 +635,14 @@ pub fn track_item(
     if let Some(ms) = duration_ms {
         item["duration_ms"] = json!(ms);
     }
-    if let Some(url) = album_override.and_then(|o| o.artwork).map(str::to_owned).or_else(|| extract_artwork(track, allow)) {
+    let own_art = extract_artwork(track, allow);
+    let override_art = album_override.and_then(|o| o.artwork).map(str::to_owned);
+    let chosen_art = if album_override.is_some_and(|o| o.is_album) {
+        override_art.or(own_art)
+    } else {
+        own_art.or(override_art)
+    };
+    if let Some(url) = chosen_art {
         item["artwork"] = json!(url);
     }
     if let Some(aid) = first_artist_id(track) {
@@ -586,7 +665,8 @@ pub fn track_item(
     if caps.item_actions && can_play {
         item["actions"] = like_actions(liked == Some(true));
     }
-    if caps.queue_metadata
+    if include_queue_metadata
+        && caps.queue_metadata
         && can_play
         && let Some(mut meta) = stream_metadata(track, caps, allow, liked, sequential)
     {
@@ -595,7 +675,10 @@ pub fn track_item(
             if !alb.title.is_empty() {
                 meta["album"] = json!(alb.title);
             }
-            if caps.stream_details && let Some(url) = alb.artwork {
+            if caps.stream_details
+                && let Some(url) = alb.artwork
+                && (alb.is_album || meta.get("artwork").is_none())
+            {
                 meta["artwork"] = json!(url);
             }
             if caps.release_metadata {

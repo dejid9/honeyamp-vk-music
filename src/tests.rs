@@ -1,58 +1,80 @@
 use super::*;
-use crate::mapping::{LinkTarget, VkPlaylistId, VkTrackId, artist_names, normalize_audio_url, parse_link_or_id, resolve_audio_url};
+use crate::mapping::{
+    LinkTarget, VkPlaylistId, VkTrackId, artist_names, extract_artwork, is_placeholder_artwork, normalize_audio_url,
+    parse_link_or_id, playlist_item, resolve_audio_url, track_fingerprint, track_item,
+};
 use crate::vk::{parse_vk_envelope, parse_web_token_response, unwrap_exchange_reply, unwrap_http_reply};
+use honeyamp_plugins::Manifest;
 
 #[test]
-fn manifest_matches_plugin_web_requests_draft_spec() {
-    let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
-    assert_eq!(manifest["api"], 1);
-    assert_eq!(manifest["id"], "dejid9.vk-music");
-    assert_eq!(manifest["version"], "0.3.0");
-    assert_eq!(manifest["runtime"], "wasm");
-    assert!(manifest.get("account").is_none());
-
-    let perms = manifest["permissions"].as_array().unwrap();
-    assert!(!perms.iter().any(|p| p == "native_code"), "wasm plugin must not request native_code");
-    assert!(!perms.iter().any(|p| p == "read_session"), "normal cookie injection needs no read_session");
-    assert!(perms.iter().any(|p| p["network"] == "login.vk.ru"));
-    assert!(perms.iter().any(|p| p["web_request"] == "login.vk.ru"));
-    assert!(perms.iter().any(|p| p["network"] == "web.api.vk.ru"));
-    assert!(perms.iter().any(|p| p["web_request"] == "web.api.vk.ru"));
-
-    let session_fields = perms.iter().find_map(|p| p["session"].as_array()).expect("session permission required");
-    assert!((1..=4).contains(&session_fields.len()));
-    assert!(session_fields.iter().any(|f| f["key"] == "remixsid" && f["optional"] != true));
-    assert!(session_fields.iter().all(|f| f["host"] == "login.vk.ru"));
-
-    assert_eq!(manifest["actions"]["login"]["mode"], "login");
-    assert_eq!(manifest["actions"]["logout"]["mode"], "logout");
-    assert!(manifest["translations"]["ru"].is_object());
-    assert!(manifest["translations"]["en"].is_object());
+fn manifest_validates_against_honeyamp_050() {
+    let raw = include_bytes!("../plugin.json");
+    let manifest = Manifest::parse(raw).expect("plugin.json must validate against honeyamp fa63e63");
+    assert_eq!(manifest.id, "dejid9.vk-music");
+    assert_eq!(manifest.version.to_string(), "0.3.1");
+    assert_eq!(manifest.runtime, honeyamp_plugins::manifest::Runtime::Wasm);
+    assert!(manifest.account.is_none());
+    assert_eq!(manifest.provides["honeyamp.playback"].to_string(), "1.0.0");
+    assert!(manifest.permissions.contains(&honeyamp_plugins::Permission::WebRequest("login.vk.ru".into())));
+    assert!(manifest.permissions.contains(&honeyamp_plugins::Permission::WebRequest("web.api.vk.ru".into())));
+    assert!(manifest.permissions.contains(&honeyamp_plugins::Permission::Network("sun9-51.vkuserphoto.ru".into())));
+    assert!(manifest.permissions.contains(&honeyamp_plugins::Permission::Network("sun1-88.vkuserphoto.ru".into())));
+    assert!(manifest.permissions.contains(&honeyamp_plugins::Permission::Network("sun9-68.vkuserphoto.ru".into())));
+    assert!(manifest.permissions.contains(&honeyamp_plugins::Permission::Network("pp.userapi.com".into())));
+    assert!(!manifest.permissions.contains(&honeyamp_plugins::Permission::ReadSession));
+    assert!(!manifest.permissions.contains(&honeyamp_plugins::Permission::NativeCode));
+    assert!(manifest.session_fields().is_some());
+    assert!(manifest.settings.contains_key("playlist-layout"));
+    assert!(manifest.settings.contains_key("playback-mode"));
+    assert!(manifest.translations.contains_key("ru"));
+    assert!(manifest.translations.contains_key("en"));
 }
 
 #[test]
-fn exchange_and_api_calls_use_host_secret_injection_without_leaking_secrets() {
-    let ex = exchange_token_call(json!({"op": "after_exchange"}));
-    assert_eq!(ex["$call"]["method"], "http.request");
-    assert_eq!(ex["$call"]["params"]["host"], "login.vk.ru");
-    assert_eq!(ex["$call"]["params"]["path"], "/?act=web_token");
-    assert_eq!(ex["$call"]["params"]["method"], "POST");
-    assert_eq!(ex["$call"]["params"]["cookies"]["remixsid"], json!({"secret": "remixsid"}));
-    assert_eq!(ex["$call"]["params"]["headers"]["Origin"], "https://vk.ru");
-    assert!(ex["$call"]["params"]["headers"].get("Cookie").is_none());
+fn secrets_status_drives_dynamic_optional_cookies_and_refresh() {
+    let start = handle(Request {
+        method: "interface.call".into(),
+        params: json!({"interface": "honeyamp.music-source", "method": "browse", "params": {"tab": "home"}}),
+    })
+    .unwrap();
+    assert_eq!(start["$call"]["method"], "settings.get");
 
-    let api = replay_api_spec(&api_spec("audio.search", vec![("q".into(), "test".into())]), Lang::Ru, json!({"op": "x"})).unwrap();
-    assert_eq!(api["$call"]["method"], "http.request");
-    assert_eq!(api["$call"]["params"]["host"], "web.api.vk.ru");
-    assert_eq!(api["$call"]["params"]["form"]["access_token"], json!({"secret": "access"}));
-    assert_eq!(api["$call"]["params"]["form"]["q"], "test");
+    let status = handle(Request {
+        method: "resume".into(),
+        params: json!({"state": start["$call"]["state"], "result": {"playback-mode": "auto", "playlist-layout": "grid"}}),
+    })
+    .unwrap();
+    assert_eq!(status["$call"]["method"], "secrets.status");
 
-    let probe = probe_audio_call("https://psv4.vkuseraudio.ru/s/v1/amp2/a.mp3", json!({"op": "resolve_probed"}));
-    assert_eq!(probe["$call"]["method"], "http.probe_audio");
-}
+    // Signed-out status immediately asks the user to sign in.
+    let err = handle(Request {
+        method: "resume".into(),
+        params: json!({"state": status["$call"]["state"], "result": {"signed_in": false, "keys": []}}),
+    })
+    .unwrap_err();
+    assert!(err.contains("Войдите") || err.contains("Sign in"));
 
-#[test]
-fn handles_token_exchange_and_refresh_flow() {
+    // Only cookies reported by `secrets.status` are sent on exchange (no missing optional `p`/`l`/`remixnsid`).
+    let ex = handle(Request {
+        method: "resume".into(),
+        params: json!({"state": status["$call"]["state"], "result": {"signed_in": true, "keys": ["remixsid", "p"]}}),
+    })
+    .unwrap();
+    let cookies = ex["$call"]["params"]["cookies"].as_object().unwrap();
+    assert_eq!(cookies.len(), 2);
+    assert_eq!(cookies["remixsid"], json!({"secret": "remixsid"}));
+    assert_eq!(cookies["p"], json!({"secret": "p"}));
+    assert!(!cookies.contains_key("l"));
+    assert!(!cookies.contains_key("remixnsid"));
+
+    // Host errors return explicit localized guidance.
+    let net_err = handle(Request {
+        method: "resume".into(),
+        params: json!({"state": status["$call"]["state"], "error": {"code": "network_disabled"}}),
+    })
+    .unwrap_err();
+    assert!(net_err.contains("сеть") || net_err.contains("network"));
+
     let (tok, uid) = parse_web_token_response(r#"{"type":"okay","data":{"access_token":"vk1.a.demo","user_id":334765553}}"#).unwrap();
     assert_eq!(tok, "vk1.a.demo");
     assert_eq!(uid, Some(334765553));
@@ -60,41 +82,108 @@ fn handles_token_exchange_and_refresh_flow() {
     assert_eq!(unwrap_http_reply(&json!({"result": {"status": 429, "retry_after_seconds": 7}})), Err(VkError::RateLimited(Some(7))));
     assert_eq!(parse_vk_envelope(r#"{"error":{"error_code":5}}"#), Err(VkError::AuthExpired));
     assert_eq!(parse_vk_envelope(r#"{"error":{"error_code":14}}"#), Err(VkError::Captcha));
-
-    // Expired access token triggers secrets.remove -> exchange -> secrets.set -> replay.
-    let stale_state = json!({"op": "tracks_page", "lang": "ru", "refreshed": false, "replay": api_spec("audio.get", vec![])});
-    let next = maybe_refresh(VkError::AuthExpired, &stale_state, Lang::Ru).unwrap();
-    assert_eq!(next["$call"]["method"], "secrets.remove");
-    assert_eq!(next["$call"]["params"]["key"], "access");
-    assert_eq!(next["$call"]["state"]["next"]["refreshed"], true);
 }
 
 #[test]
-fn describe_home_links_and_playlist_tracks_stay_clean() {
-    let ru = describe(
-        &json!({"locale": "ru", "roles": true, "links": true, "collection_query": true, "release_separator": true}),
-        &json!({"start": "library-tracks"}),
-    );
-    assert_eq!(ru["name"], "ВК Музыка");
-    assert_eq!(ru["tabs"][0]["id"], "library-tracks");
-    assert_eq!(ru["collection_query"], "collection:");
+fn resolve_probes_audio_and_reads_url_from_probe_result() {
+    let url = "https://psv4.vkuseraudio.ru/s/v1/amp2/sample.mp3";
+    let state = json!({"op": "resolve_done", "caps": {"locale": "ru", "stream_details": true}, "playback_auto": true, "cookie_keys": ["remixsid"]});
+    let track_resp = json!([{"owner_id": 1, "id": 2, "title": "Test", "duration": 180, "url": url}]);
+    let probe = handle(Request {
+        method: "resume".into(),
+        params: json!({"state": state, "result": {"status": 200, "text": json!({"response": track_resp}).to_string()}}),
+    })
+    .unwrap();
+    assert_eq!(probe["$call"]["method"], "http.probe_audio");
+    assert!(!probe["$call"]["state"].to_string().contains(url), "signed URL must stay out of state");
 
-    let caps = Caps::from_params(&json!({"locale": "ru", "links": true, "liked_sections": true, "action_labels": true, "item_actions": true}));
+    let seekable = handle(Request {
+        method: "resume".into(),
+        params: json!({"state": probe["$call"]["state"], "result": {"url": url, "seekable": true}}),
+    })
+    .unwrap();
+    assert_eq!(seekable["stream"]["url"], url);
+    assert!(seekable["stream"].get("sequential").is_none());
+
+    let linear = handle(Request {
+        method: "resume".into(),
+        params: json!({"state": probe["$call"]["state"], "result": {"url": url, "seekable": false}}),
+    })
+    .unwrap();
+    assert_eq!(linear["stream"]["url"], url);
+    assert_eq!(linear["stream"]["sequential"], true);
+}
+
+#[test]
+fn matches_cloned_my_music_tracks_via_fingerprint_and_supports_grid_layout() {
+    let lib_track = json!({"owner_id": 334765553, "id": 999999, "title": "Divinity", "artist": "Porter Robinson", "duration": 368, "is_licensed": true});
+    let pl_track = json!({"owner_id": -2001485874, "id": 6485874, "title": "Divinity", "artist": "Porter Robinson", "duration": 368, "is_licensed": true});
+    let mut lib = MyLibrary::default();
+    lib.extend_from_rows(&[lib_track]);
+    assert!(track_fingerprint(&pl_track).is_some());
+    assert!(lib.contains_track(&pl_track), "cloned library track must match playlist copy");
+
+    let state = json!({
+        "uid": 334765553, "page": 0, "pl_id": "playlist:334765553:1", "is_album": false,
+        "caps": {"locale": "ru", "links": true, "item_actions": true},
+        "playback_auto": true, "grid_tracks": true, "my_lib": lib.to_cache_value()
+    });
+    let tracks_resp = json!({"count": 1, "items": [pl_track]});
+    let meta_resp = json!({"playlist": {"owner_id": 334765553, "id": 1, "title": "Favorites", "photo": {"photo_300": "https://sun9-51.vkuserphoto.ru/pl.jpg"}}});
+    let reply = format_playlist_reply(&state, &tracks_resp, Some(&meta_resp));
+    assert_eq!(reply["layout"], "grid");
+    assert_eq!(reply["items"][0]["liked"], true);
+    // In auto playback mode, queue_metadata is omitted so resolve probes per track cleanly.
+    assert!(reply["items"][0].get("queue_metadata").is_none());
+}
+
+#[test]
+fn artwork_prefers_real_track_cover_in_playlist_and_rejects_placeholders() {
     let allow = HostAllowlist::global();
-    let own_pl = playlist_item(&json!({"owner_id": 1, "id": 2, "title": "My", "count": 3}), caps, allow, Some(false), Some(1)).unwrap();
+    let caps = Caps::from_params(&json!({"locale": "ru"}));
+    assert!(is_placeholder_artwork("https://sun9-51.vkuserphoto.ru/images/audio_placeholder.png"));
+    assert_eq!(
+        extract_artwork(&json!({"thumbs": [{"photo_300": "https://sun9-51.vkuserphoto.ru/images/audio_placeholder.png"}, {"photo_300": "https://sun9-51.vkuserphoto.ru/real.jpg"}]}), allow).as_deref(),
+        Some("https://sun9-51.vkuserphoto.ru/real.jpg")
+    );
+    let track = json!({
+        "owner_id": -200, "id": 5, "title": "Own", "artist": "Art", "duration": 100, "is_licensed": true,
+        "thumb": {"photo_300": "https://sun1-88.vkuserphoto.ru/track.jpg"}
+    });
+    let pl_ov = AlbumOverride {
+        id: "playlist:1:2",
+        title: "Mix",
+        artwork: Some("https://sun9-51.vkuserphoto.ru/pl.jpg"),
+        year: None,
+        artist: None,
+        is_album: false,
+    };
+    let item = track_item(&track, caps, allow, None, None, Some(pl_ov), true).unwrap();
+    assert_eq!(item["artwork"], "https://sun1-88.vkuserphoto.ru/track.jpg");
+}
+
+#[test]
+fn radio_skips_restricted_prefers_playable_and_tags_mode() {
+    let allow = HostAllowlist::global();
+    let caps = Caps::from_params(&json!({"locale": "ru"}));
+    let rows = vec![
+        json!({"owner_id": 1, "id": 1, "title": "Restricted", "duration": 120, "content_restricted": 1, "is_licensed": true}),
+        json!({"owner_id": 1, "id": 2, "title": "NoUrl", "duration": 120, "url": ""}),
+        json!({"owner_id": 1, "id": 3, "title": "Playable", "duration": 180, "is_licensed": true}),
+    ];
+    let (items, consumed) = collect_radio_items(&rows, caps, allow, false, 1, true);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], "track:1:3.r");
+    assert_eq!(consumed, 3);
+    assert_eq!(
+        VkTrackId::parse_item_id_with_mode("track:1:3.r"),
+        Some((VkTrackId { owner_id: 1, id: 3, access_key: None }, Some(false)))
+    );
+    assert_eq!(VkTrackId::parse_item_id("track:1:3.s").unwrap().to_vk_param(), "1_3");
+
+    let own_pl = playlist_item(&json!({"owner_id": 1, "id": 2, "title": "My", "count": 3}), Caps::from_params(&json!({"locale": "ru", "item_actions": true})), allow, Some(false), Some(1)).unwrap();
     assert!(own_pl.get("liked").is_none());
     assert_eq!(own_pl["actions"], json!([]));
-    let page = build_home_page(caps, vec![own_pl], vec![], vec![]);
-    let titles: Vec<&str> = page["sections"].as_array().unwrap().iter().filter_map(|s| s["title"].as_str()).collect();
-    for link in page["links"].as_array().unwrap() {
-        assert!(titles.contains(&link["title"].as_str().unwrap()));
-    }
-}
-
-#[test]
-fn parses_ids_links_and_mp3_deterministically() {
-    let t = VkTrackId::parse_item_id("track:-2001485874:6485874").unwrap();
-    assert_eq!(t.to_vk_param(), "-2001485874_6485874");
     assert_eq!(
         parse_link_or_id("https://vk.ru/music/album/-2000123_987_xyz"),
         Some(LinkTarget::Playlist(VkPlaylistId { owner_id: -2000123, id: 987, access_key: Some("xyz".into()), is_album: true }))
@@ -104,6 +193,5 @@ fn parses_ids_links_and_mp3_deterministically() {
         Some(("https://cs1-41v4.vkuseraudio.net/p1/audios/abcdef.mp3?extra=xyz".into(), "mp3"))
     );
     assert_eq!(resolve_audio_url(&json!({"url": "", "audio_streams": [{"type": "aac", "url": "https://vd1.okcdn.ru/x.m4a"}]})), None);
-    let raw = json!({"main_artists": [{"name": "Porter Robinson"}], "featured_artists": [{"name": "Amy Millan"}]});
-    assert_eq!(artist_names(&raw), "Porter Robinson, Amy Millan");
+    assert_eq!(artist_names(&json!({"main_artists": [{"name": "Porter Robinson"}], "featured_artists": [{"name": "Amy Millan"}]})), "Porter Robinson, Amy Millan");
 }

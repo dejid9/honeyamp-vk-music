@@ -19,6 +19,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: archhaze24/honeyamp
+          ref: fa63e636ca1e6a3794e4dc29f106bc713391e5c7
+          path: honeyamp
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -28,55 +33,12 @@ jobs:
       - run: cargo test
       - name: Build Wasm module
         run: cargo build --release --target wasm32-unknown-unknown --bin vk-music
-      - name: Verify Wasm has no imports and pack HAMP v1 archive
-        run: |
-          python3 - <<'PY'
-          import json, struct, pathlib
-
-          manifest_bytes = pathlib.Path("plugin.json").read_bytes()
-          manifest = json.loads(manifest_bytes.decode("utf-8"))
-          assert manifest["api"] == 1
-          assert manifest["runtime"] == "wasm"
-          assert len(manifest_bytes) <= 64 * 1024
-
-          wasm_bytes = pathlib.Path("target/wasm32-unknown-unknown/release/vk-music.wasm").read_bytes()
-          assert wasm_bytes[:8] == b"\x00asm\x01\x00\x00\x00", "invalid wasm header"
-          assert len(wasm_bytes) <= 16 * 1024 * 1024
-
-          # Walk Wasm sections to ensure section 2 (Import) is absent or has 0 entries.
-          pos = 8
-          while pos < len(wasm_bytes):
-              sec_id = wasm_bytes[pos]
-              pos += 1
-              size, shift = 0, 0
-              while True:
-                  b = wasm_bytes[pos]
-                  pos += 1
-                  size |= (b & 0x7f) << shift
-                  if not (b & 0x80):
-                      break
-                  shift += 7
-              if sec_id == 2:
-                  count, cshift, cpos = 0, 0, pos
-                  while True:
-                      b = wasm_bytes[cpos]
-                      cpos += 1
-                      count |= (b & 0x7f) << cshift
-                      if not (b & 0x80):
-                          break
-                      cshift += 7
-                  assert count == 0, f"Wasm module must have 0 imports, found {count}"
-              pos += size
-
-          out = b"HAMP\x01" + struct.pack(">I", len(manifest_bytes)) + manifest_bytes + wasm_bytes
-          out_path = pathlib.Path("dejid9.vk-music-0.3.0.hamp")
-          out_path.write_bytes(out)
-          print(f"Packed {out_path} (manifest={len(manifest_bytes)}B, wasm={len(wasm_bytes)}B, total={len(out)}B)")
-          PY
+      - name: Pack .hamp with honeyamp-plugins pack
+        run: cargo run --locked --manifest-path honeyamp/Cargo.toml -p honeyamp-plugins --example pack -- plugin.json target/wasm32-unknown-unknown/release/vk-music.wasm dejid9.vk-music-0.3.1.hamp
       - uses: actions/upload-artifact@v7
         with:
-          name: vk-music-wasm-0.3.0
+          name: vk-music-wasm-0.3.1
           path: |
-            dejid9.vk-music-0.3.0.hamp
+            dejid9.vk-music-0.3.1.hamp
             target/wasm32-unknown-unknown/release/vk-music.wasm
           if-no-files-found: error

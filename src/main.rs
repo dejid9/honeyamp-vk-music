@@ -6,23 +6,78 @@ use honeyamp_plugin_sdk::source::{Layout, Navigation, Page};
 use honeyamp_plugin_sdk::{Request, Value, export};
 use locale::Lang;
 use mapping::{
-    AlbumOverride, Caps, HostAllowlist, LinkTarget, VkPlaylistId, VkTrackId, artist_item, clean, like_actions,
-    parse_link_or_id, playlist_item, resolve_audio_url, stream_metadata, strip_stream_details, track_item, url_host,
-    valid_artist_id,
+    AlbumOverride, Caps, HostAllowlist, LinkTarget, VkPlaylistId, VkTrackId, artist_item, clean, is_playable_track,
+    like_actions, parse_link_or_id, playlist_item, resolve_audio_url, stream_metadata, strip_stream_details,
+    track_fingerprint, track_item_inner, url_host, valid_artist_id,
 };
 use serde_json::json;
 use std::collections::HashSet;
 use vk::{
-    VkError, api_spec, exchange_token_call, probe_audio_call, replay_api_spec, secrets_remove_access_call,
-    secrets_set_call, unwrap_exchange_reply, unwrap_http_reply,
+    SESSION_COOKIE_KEYS, VkError, api_spec, exchange_token_call, probe_audio_call, replay_api_spec,
+    secrets_remove_access_call, secrets_set_call, secrets_status_call, unwrap_exchange_reply, unwrap_http_reply,
+    vk_rows,
 };
 
-const PAGE_SIZE: u32 = 24;
+const PAGE_SIZE: u32 = 40;
+const MY_TRACKS_FETCH_SIZE: u32 = 80;
+const MY_TRACKS_MAX_PAGES: u32 = 3;
 const MAX_PLAYLIST_ITEMS: u32 = 100;
+const RADIO_FETCH_COUNT: u32 = 25;
 const UID_CACHE_KEY: &str = "vk_uid";
 const MY_TRACKS_CACHE_KEY: &str = "my_tracks";
 
 type Reply = Result<Value, String>;
+
+#[derive(Default)]
+struct MyLibrary {
+    keys: HashSet<(i64, u64)>,
+    fps: HashSet<String>,
+}
+
+impl MyLibrary {
+    fn from_cache_value(value: &Value) -> Option<Self> {
+        let keys_arr = value["keys"].as_array()?;
+        let mut keys = HashSet::with_capacity(keys_arr.len());
+        for pair in keys_arr {
+            keys.insert((pair[0].as_i64()?, pair[1].as_u64()?));
+        }
+        let mut fps = HashSet::new();
+        if let Some(arr) = value["fps"].as_array() {
+            for v in arr {
+                if let Some(s) = v.as_str() {
+                    fps.insert(s.to_owned());
+                }
+            }
+        }
+        Some(Self { keys, fps })
+    }
+
+    fn to_cache_value(&self) -> Value {
+        let keys: Vec<Value> = self.keys.iter().map(|(o, i)| json!([o, i])).collect();
+        let fps: Vec<Value> = self.fps.iter().map(|f| json!(f)).collect();
+        json!({"keys": keys, "fps": fps})
+    }
+
+    fn extend_from_rows(&mut self, rows: &[Value]) {
+        for raw in rows {
+            if let (Some(o), Some(i)) = (raw["owner_id"].as_i64(), raw["id"].as_u64()) {
+                self.keys.insert((o, i));
+            }
+            if let Some(fp) = track_fingerprint(raw) {
+                self.fps.insert(fp);
+            }
+        }
+    }
+
+    fn contains_track(&self, raw: &Value) -> bool {
+        if let (Some(o), Some(i)) = (raw["owner_id"].as_i64(), raw["id"].as_u64())
+            && self.keys.contains(&(o, i))
+        {
+            return true;
+        }
+        track_fingerprint(raw).is_some_and(|fp| self.fps.contains(&fp))
+    }
+}
 
 fn handle(request: Request) -> Reply {
     match request.method.as_str() {
@@ -37,16 +92,6 @@ fn default_lang() -> Lang {
     Lang::Ru
 }
 
-fn action_run(params: &Value) -> Reply {
-    let action = params["action"].as_str().ok_or("Missing action.")?;
-    let lang = default_lang();
-    match action {
-        "check" => call_vk_with_retry(api_spec("users.get", vec![]), "check_user", json!({}), lang),
-        "like" | "unlike" => start_like(&params["context"]["selection"], action == "like", lang),
-        _ => Err("Unknown action.".into()),
-    }
-}
-
 fn lang_code(lang: Lang) -> &'static str {
     if lang.is_ru() { "ru" } else { "en" }
 }
@@ -55,52 +100,24 @@ fn lang_from_state(state: &Value) -> Lang {
     Lang::from_locale(state["lang"].as_str())
 }
 
-fn start_like(selection: &Value, add: bool, lang: Lang) -> Reply {
-    let id_str = selection["id"].as_str().ok_or("Invalid selection.")?;
-    let update = selection["actions"].is_array();
-    if let Some(track) = VkTrackId::parse_item_id(id_str) {
-        let mut params = vec![
-            ("owner_id".into(), track.owner_id.to_string()),
-            ("audio_id".into(), track.id.to_string()),
-        ];
-        if let Some(key) = track.access_key {
-            params.push(("access_key".into(), key));
-        }
-        let method = if add { "audio.add" } else { "audio.delete" };
-        let spec = api_spec(method, params);
-        let state = json!({
-            "add": add,
-            "update": update,
-            "invalidate_tracks": true
-        });
-        return call_vk_with_retry(spec, "like_done", state, lang);
-    }
-    if let Some(pl) = VkPlaylistId::parse_item_id(id_str) {
-        // First read cached UID so we never accidentally delete the user's own playlist.
-        let state = json!({
-            "op": "like_pl_uid",
-            "lang": lang_code(lang),
-            "add": add,
-            "update": update,
-            "owner_id": pl.owner_id,
-            "playlist_id": pl.id,
-            "access_key": pl.access_key
-        });
-        return Ok(json!({
-            "$call": {
-                "method": "storage.get",
-                "on_error": true,
-                "params": {"area": "cache", "key": UID_CACHE_KEY},
-                "state": state
-            }
-        }));
-    }
-    Err(lang
-        .text(
-            "Это действие доступно только для треков, альбомов и плейлистов.",
-            "This action supports tracks, albums, and playlists only.",
-        )
-        .into())
+fn action_run(params: &Value) -> Reply {
+    let action = params["action"].as_str().ok_or("Missing action.")?;
+    let lang = default_lang();
+    let kind = match action {
+        "check" => "action_check",
+        "like" => "action_like",
+        "unlike" => "action_unlike",
+        _ => return Err("Unknown action.".into()),
+    };
+    let next = json!({
+        "op": "after_status",
+        "source_op": kind,
+        "selection": params["context"]["selection"],
+        "lang": lang_code(lang),
+        "playback_auto": true,
+        "grid_tracks": false
+    });
+    Ok(secrets_status_call(next))
 }
 
 fn interface_call(v: &Value) -> Reply {
@@ -137,20 +154,58 @@ fn call_vk_with_retry(spec: Value, next_op: &str, mut state: Value, lang: Lang) 
     replay_api_spec(&spec, lang, state)
 }
 
-/// Handle `sign_in_required` or VK error 5 by removing the stale `access` token,
-/// exchanging saved cookies at `login.vk.ru/?act=web_token`, saving the new `access` token
-/// via `secrets.set`, and replaying the original request once.
+/// On `AuthExpired` (HTTP 401 or VK error 5), remove the expired `access` token,
+/// re-exchange using saved `cookie_keys` once, store the new token, and replay the request.
 fn maybe_refresh(err: VkError, state: &Value, lang: Lang) -> Reply {
-    if matches!(err, VkError::NotSignedIn | VkError::AuthExpired)
-        && state["refreshed"] != true
-        && state["replay"].is_object()
-    {
+    if err == VkError::AuthExpired && state["refreshed"] != true && state["replay"].is_object() {
         let mut after_save = state.clone();
         after_save["refreshed"] = json!(true);
-        let remove_state = json!({"op": "after_remove_access", "next": after_save, "lang": lang_code(lang)});
+        let remove_state = json!({
+            "op": "after_remove_access",
+            "next": after_save,
+            "cookie_keys": state["cookie_keys"],
+            "lang": lang_code(lang)
+        });
         return Ok(secrets_remove_access_call(remove_state));
     }
     Err(err.message(lang))
+}
+
+fn extract_cookie_keys(keys_val: &Value) -> Vec<String> {
+    keys_val
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|k| SESSION_COOKIE_KEYS.contains(k))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn cookie_keys_from_state(state: &Value) -> Vec<String> {
+    extract_cookie_keys(&state["cookie_keys"])
+}
+
+fn playback_auto(state: &Value) -> bool {
+    state["playback_auto"].as_bool().unwrap_or(true)
+}
+
+fn grid_tracks(state: &Value) -> bool {
+    state["grid_tracks"] == true
+}
+
+fn track_item_mode(
+    track: &Value,
+    caps: Caps,
+    allow: &HostAllowlist,
+    liked: Option<bool>,
+    position: Option<u16>,
+    album_override: Option<AlbumOverride<'_>>,
+    auto_mode: bool,
+) -> Option<Value> {
+    // When `playback-mode == "auto"` (with `honeyamp.playback: "1.0.0"`), omit `queue_metadata`
+    // so honeyamp calls `resolve` + `http.probe_audio` per track without `stream format changed`.
+    track_item_inner(track, caps, allow, liked, position, album_override, !auto_mode, !auto_mode)
 }
 
 fn resume(v: &Value) -> Reply {
@@ -158,11 +213,29 @@ fn resume(v: &Value) -> Reply {
     let op = state["op"].as_str().unwrap_or_default();
     let lang = lang_from_state(state);
 
+    // Handle host-level errors on calls that don't parse them via `unwrap_*_reply`.
+    if let Some(err) = v.get("error").filter(|e| e.is_object())
+        && matches!(op, "after_status" | "after_remove_access" | "after_set_access")
+    {
+        return Err(VkError::from_host_error(err).message(lang));
+    }
+
     match op {
         "emit_reply" => Ok(state["reply"].clone()),
+        "after_settings" => after_settings(&state["source_op"], &state["params"], &v["result"]),
+        "after_status" => after_status(state, v, lang),
         "after_remove_access" => {
-            let ex_state = json!({"op": "after_exchange", "next": state["next"], "lang": lang_code(lang)});
-            Ok(exchange_token_call(ex_state))
+            let cookies = cookie_keys_from_state(state);
+            if cookies.is_empty() {
+                return Err(VkError::NotSignedIn.message(lang));
+            }
+            let ex_state = json!({
+                "op": "after_exchange",
+                "next": state["next"],
+                "cookie_keys": cookies,
+                "lang": lang_code(lang)
+            });
+            Ok(exchange_token_call(&cookies, ex_state))
         }
         "after_exchange" => {
             let (token, uid) = unwrap_exchange_reply(v).map_err(|e| e.message(lang))?;
@@ -170,29 +243,34 @@ fn resume(v: &Value) -> Reply {
             if let Some(u) = uid {
                 next["uid"] = json!(u);
             }
-            let set_state = json!({"op": "after_set_access", "next": next, "lang": lang_code(lang)});
+            let set_state = json!({
+                "op": "after_set_access",
+                "next": next,
+                "is_replay": next["replay"].is_object(),
+                "lang": lang_code(lang)
+            });
             Ok(secrets_set_call(&token, set_state))
         }
         "after_set_access" => {
-            let next = &state["next"];
-            if let Some(uid) = next["uid"].as_i64() {
-                // Save non-secret UID in cache before replaying the VK request.
+            let next = state["next"].clone();
+            let is_replay = state["is_replay"] == true;
+            if !is_replay && let Some(uid) = next["uid"].as_i64() {
                 return Ok(json!({
                     "$call": {
                         "method": "storage.set",
                         "on_error": true,
                         "params": {"area": "cache", "key": UID_CACHE_KEY, "value": uid},
-                        "state": {"op": "after_save_uid", "next": next, "lang": lang_code(lang)}
+                        "state": {"op": "after_auth_ready", "next": next, "lang": lang_code(lang)}
                     }
                 }));
             }
-            replay_api_spec(&next["replay"], lang, next.clone())
+            if is_replay {
+                replay_api_spec(&next["replay"], lang, next.clone())
+            } else {
+                after_auth_ready(&next, lang)
+            }
         }
-        "after_save_uid" => {
-            let next = &state["next"];
-            replay_api_spec(&next["replay"], lang, next.clone())
-        }
-        "after_settings" => after_settings(&state["source_op"], &state["params"], &v["result"]),
+        "after_auth_ready" => after_auth_ready(&state["next"], lang),
         "after_uid" => after_uid(state, v),
         "after_uid_user" => {
             let resp = match unwrap_http_reply(v) {
@@ -217,24 +295,18 @@ fn resume(v: &Value) -> Reply {
             }))
         }
         "after_uid_saved" => dispatch_with_uid(&state["next"]),
-        "after_my_tracks_cache" => {
-            let cached = if v["error"].is_null() {
-                parse_cached_my_tracks(&v["result"]["value"])
-            } else {
-                None
-            };
-            let mut next = state.clone();
-            next["my_keys"] = cached.map_or(Value::Null, |keys| {
-                Value::Array(keys.into_iter().map(|(o, i)| json!([o, i])).collect())
-            });
-            dispatch_after_cache(&next)
-        }
+        "after_my_tracks_cache" => after_my_tracks_cache(state, v, lang),
+        "after_my_tracks_page" => after_my_tracks_page(state, v, lang),
+        "after_my_tracks_saved" => dispatch_after_cache(&state["next"]),
         "check_user" => {
             let resp = match unwrap_http_reply(v) {
                 Ok(data) => data,
                 Err(e) => return maybe_refresh(e, state, lang),
             };
-            let user = resp.as_array().and_then(|arr| arr.first()).ok_or_else(|| VkError::InvalidResponse.message(lang))?;
+            let user = resp
+                .as_array()
+                .and_then(|arr| arr.first())
+                .ok_or_else(|| VkError::InvalidResponse.message(lang))?;
             let uid = user["id"].as_i64().filter(|n| *n > 0).ok_or_else(|| VkError::InvalidResponse.message(lang))?;
             let name = format!(
                 "{} {}",
@@ -243,20 +315,21 @@ fn resume(v: &Value) -> Reply {
             )
             .trim()
             .to_owned();
-            let sub_state = json!({"op": "check_sub", "uid": uid, "name": name, "lang": lang_code(lang)});
+            let sub_state = json!({
+                "op": "check_sub", "uid": uid, "name": name,
+                "cookie_keys": state["cookie_keys"], "lang": lang_code(lang)
+            });
             call_vk_with_retry(api_spec("combo.getLastMusicSubscription", vec![]), "check_sub", sub_state, lang)
         }
         "check_sub" => {
             let uid = state["uid"].as_i64().unwrap_or(0);
             let name = state["name"].as_str().unwrap_or_default();
-            let sub = unwrap_http_reply(v)
-                .ok()
-                .and_then(|r| {
-                    r["is_active"]
-                        .as_bool()
-                        .or_else(|| r["active"].as_bool())
-                        .or_else(|| r["status"].as_str().map(|s| s == "active" || s == "trial"))
-                });
+            let sub = unwrap_http_reply(v).ok().and_then(|r| {
+                r["is_active"]
+                    .as_bool()
+                    .or_else(|| r["active"].as_bool())
+                    .or_else(|| r["status"].as_str().map(|s| s == "active" || s == "trial"))
+            });
             let sub_text = match sub {
                 Some(true) => lang.text("подписка активна", "subscription active"),
                 Some(false) => lang.text(
@@ -301,11 +374,10 @@ fn resume(v: &Value) -> Reply {
             }
             let method = if add { "audio.followPlaylist" } else { "audio.deletePlaylist" };
             let next_state = json!({
-                "op": "like_done",
-                "lang": lang_code(lang),
                 "add": add,
                 "update": state["update"] == true,
-                "invalidate_tracks": false
+                "invalidate_tracks": false,
+                "cookie_keys": state["cookie_keys"]
             });
             call_vk_with_retry(api_spec(method, params), "like_done", next_state, lang)
         }
@@ -357,39 +429,143 @@ fn resume(v: &Value) -> Reply {
         "search_kind_done" => resume_search_kind(state, v, lang),
         "metadata_done" => resume_metadata(state, v, lang),
         "resolve_done" => resume_resolve(state, v, lang),
-        "resolve_probed" => resume_resolve_probed(state, v),
+        "resolve_probed" => resume_resolve_probed(state, v, lang),
         "radio_done" => resume_radio(state, v, lang),
+        "radio_fallback_nouid" => resume_radio_nouid(state, v, lang),
+        "radio_fallback_mine" => resume_radio_mine(state, v, lang),
+        "radio_fallback_seed" => resume_radio_seed(state, v, lang),
+        "radio_probed" => resume_radio_probed(state, v, lang),
         _ => Err("Unknown continuation.".into()),
     }
 }
 
 fn after_settings(source_op: &Value, params: &Value, settings: &Value) -> Reply {
     let caps = Caps::from_params(params);
-    let sequential = !settings["seekable-streams"].as_bool().unwrap_or(false);
-    match source_op.as_str().unwrap_or_default() {
-        "describe" => Ok(describe(params, settings)),
-        "metadata" => start_metadata(params, caps, sequential),
-        "resolve" => start_resolve(params, caps, sequential),
-        "radio" => start_radio(params, caps, sequential),
-        op @ ("browse" | "detail" | "search") => {
-            let state = json!({
-                "op": "after_uid",
-                "source_op": op,
-                "params": params,
-                "sequential": sequential,
-                "lang": lang_code(caps.lang)
-            });
+    let op = source_op.as_str().unwrap_or_default();
+    if op == "describe" {
+        return Ok(describe(params, settings));
+    }
+    let auto_mode = settings["playback-mode"].as_str() != Some("sequential");
+    let grid = settings["playlist-layout"].as_str() == Some("grid");
+    let next = json!({
+        "op": "after_status",
+        "source_op": op,
+        "params": params,
+        "playback_auto": auto_mode,
+        "grid_tracks": grid,
+        "lang": lang_code(caps.lang)
+    });
+    Ok(secrets_status_call(next))
+}
+
+fn after_status(state: &Value, v: &Value, lang: Lang) -> Reply {
+    let result = &v["result"];
+    if result["signed_in"] != true {
+        return Err(VkError::NotSignedIn.message(lang));
+    }
+    let keys = &result["keys"];
+    let cookie_keys = extract_cookie_keys(keys);
+    let mut next = state.clone();
+    next["cookie_keys"] = json!(cookie_keys);
+    let has_access = keys.as_array().is_some_and(|arr| arr.iter().any(|k| k == "access"));
+    if has_access {
+        return after_auth_ready(&next, lang);
+    }
+    if cookie_keys.is_empty() {
+        return Err(VkError::NotSignedIn.message(lang));
+    }
+    let ex_state = json!({
+        "op": "after_exchange",
+        "next": next,
+        "cookie_keys": cookie_keys,
+        "lang": lang_code(lang)
+    });
+    Ok(exchange_token_call(&cookie_keys, ex_state))
+}
+
+fn after_auth_ready(state: &Value, lang: Lang) -> Reply {
+    let op = state["source_op"].as_str().unwrap_or_default();
+    let cookie_keys = state["cookie_keys"].clone();
+    match op {
+        "action_check" => call_vk_with_retry(
+            api_spec("users.get", vec![]),
+            "check_user",
+            json!({"cookie_keys": cookie_keys}),
+            lang,
+        ),
+        "action_like" | "action_unlike" => {
+            start_like(&state["selection"], op == "action_like", cookie_keys, lang)
+        }
+        "metadata" => start_metadata(&state["params"], playback_auto(state), cookie_keys),
+        "resolve" => start_resolve(&state["params"], playback_auto(state), cookie_keys),
+        "radio" => start_radio(&state["params"], playback_auto(state), cookie_keys),
+        "browse" | "detail" | "search" => {
+            if let Some(uid) = state["uid"].as_i64().filter(|n| *n > 0) {
+                let mut next = state.clone();
+                next["uid"] = json!(uid);
+                return dispatch_with_uid(&next);
+            }
+            let mut next = state.clone();
+            next["op"] = json!("after_uid");
             Ok(json!({
                 "$call": {
                     "method": "storage.get",
                     "on_error": true,
                     "params": {"area": "cache", "key": UID_CACHE_KEY},
-                    "state": state
+                    "state": next
                 }
             }))
         }
         _ => Err("Unknown operation.".into()),
     }
+}
+
+fn start_like(selection: &Value, add: bool, cookie_keys: Value, lang: Lang) -> Reply {
+    let id_str = selection["id"].as_str().ok_or("Invalid selection.")?;
+    let update = selection["actions"].is_array();
+    if let Some(track) = VkTrackId::parse_item_id(id_str) {
+        let mut params = vec![
+            ("owner_id".into(), track.owner_id.to_string()),
+            ("audio_id".into(), track.id.to_string()),
+        ];
+        if let Some(key) = track.access_key {
+            params.push(("access_key".into(), key));
+        }
+        let method = if add { "audio.add" } else { "audio.delete" };
+        let state = json!({
+            "add": add,
+            "update": update,
+            "invalidate_tracks": true,
+            "cookie_keys": cookie_keys
+        });
+        return call_vk_with_retry(api_spec(method, params), "like_done", state, lang);
+    }
+    if let Some(pl) = VkPlaylistId::parse_item_id(id_str) {
+        let state = json!({
+            "op": "like_pl_uid",
+            "lang": lang_code(lang),
+            "add": add,
+            "update": update,
+            "owner_id": pl.owner_id,
+            "playlist_id": pl.id,
+            "access_key": pl.access_key,
+            "cookie_keys": cookie_keys
+        });
+        return Ok(json!({
+            "$call": {
+                "method": "storage.get",
+                "on_error": true,
+                "params": {"area": "cache", "key": UID_CACHE_KEY},
+                "state": state
+            }
+        }));
+    }
+    Err(lang
+        .text(
+            "Это действие доступно только для треков, альбомов и плейлистов.",
+            "This action supports tracks, albums, and playlists only.",
+        )
+        .into())
 }
 
 fn after_uid(state: &Value, v: &Value) -> Reply {
@@ -401,8 +577,8 @@ fn after_uid(state: &Value, v: &Value) -> Reply {
         next["uid"] = json!(uid);
         return dispatch_with_uid(&next);
     }
-    let mut next = state.clone();
-    call_vk_with_retry(api_spec("users.get", vec![]), "after_uid_user", std::mem::take(&mut next), lang)
+    let next = state.clone();
+    call_vk_with_retry(api_spec("users.get", vec![]), "after_uid_user", next, lang)
 }
 
 fn dispatch_with_uid(state: &Value) -> Reply {
@@ -424,6 +600,85 @@ fn dispatch_with_uid(state: &Value) -> Reply {
     dispatch_after_cache(state)
 }
 
+fn after_my_tracks_cache(state: &Value, v: &Value, lang: Lang) -> Reply {
+    if v["error"].is_null()
+        && let Some(lib) = MyLibrary::from_cache_value(&v["result"]["value"])
+    {
+        let mut next = state.clone();
+        next["my_lib"] = lib.to_cache_value();
+        return dispatch_after_cache(&next);
+    }
+    // Cache miss: automatically fetch user's library (up to 3 x 80 = 240 tracks)
+    // so tracks in playlists/search/explore get accurate liked marks.
+    let uid = state["uid"].as_i64().unwrap_or(0);
+    if uid <= 0 {
+        return dispatch_after_cache(state);
+    }
+    let max_pages = if state["source_op"] == "search" { 2 } else { MY_TRACKS_MAX_PAGES };
+    let spec = api_spec(
+        "audio.get",
+        vec![
+            ("owner_id".into(), uid.to_string()),
+            ("offset".into(), "0".into()),
+            ("count".into(), MY_TRACKS_FETCH_SIZE.to_string()),
+        ],
+    );
+    let fetch_state = json!({
+        "next": state,
+        "uid": uid,
+        "fetch_page": 0,
+        "max_pages": max_pages,
+        "acc": {"keys": [], "fps": []},
+        "cookie_keys": state["cookie_keys"]
+    });
+    call_vk_with_retry(spec, "after_my_tracks_page", fetch_state, lang)
+}
+
+fn after_my_tracks_page(state: &Value, v: &Value, lang: Lang) -> Reply {
+    let mut next = state["next"].clone();
+    let Ok(resp) = unwrap_http_reply(v) else {
+        // Never fail playlist loading if the optional liked-membership lookup errors.
+        return dispatch_after_cache(&next);
+    };
+    let mut lib = MyLibrary::from_cache_value(&state["acc"]).unwrap_or_default();
+    let rows = vk_rows(&resp);
+    lib.extend_from_rows(rows);
+    let total = resp["count"].as_u64().unwrap_or(0);
+    let page = state["fetch_page"].as_u64().unwrap_or(0) as u32;
+    let max_pages = state["max_pages"].as_u64().unwrap_or(1) as u32;
+    let fetched = page.saturating_add(1).saturating_mul(MY_TRACKS_FETCH_SIZE);
+    if !rows.is_empty() && u64::from(fetched) < total && page + 1 < max_pages {
+        let uid = state["uid"].as_i64().unwrap_or(0);
+        let spec = api_spec(
+            "audio.get",
+            vec![
+                ("owner_id".into(), uid.to_string()),
+                ("offset".into(), fetched.to_string()),
+                ("count".into(), MY_TRACKS_FETCH_SIZE.to_string()),
+            ],
+        );
+        let next_fetch = json!({
+            "next": next,
+            "uid": uid,
+            "fetch_page": page + 1,
+            "max_pages": max_pages,
+            "acc": lib.to_cache_value(),
+            "cookie_keys": state["cookie_keys"]
+        });
+        return call_vk_with_retry(spec, "after_my_tracks_page", next_fetch, lang);
+    }
+    let val = lib.to_cache_value();
+    next["my_lib"] = val.clone();
+    Ok(json!({
+        "$call": {
+            "method": "storage.set",
+            "on_error": true,
+            "params": {"area": "cache", "key": MY_TRACKS_CACHE_KEY, "value": val},
+            "state": {"op": "after_my_tracks_saved", "next": next, "lang": lang_code(lang)}
+        }
+    }))
+}
+
 fn parse_cursor(cursor: &Value) -> Result<u32, String> {
     match cursor {
         Value::Null => Ok(0),
@@ -434,31 +689,12 @@ fn parse_cursor(cursor: &Value) -> Result<u32, String> {
     }
 }
 
-fn parse_cached_my_tracks(value: &Value) -> Option<HashSet<(i64, u64)>> {
-    let arr = value["keys"].as_array()?;
-    let mut keys = HashSet::with_capacity(arr.len());
-    for pair in arr {
-        let oid = pair[0].as_i64()?;
-        let id = pair[1].as_u64()?;
-        keys.insert((oid, id));
-    }
-    Some(keys)
+fn lib_from_state(state: &Value) -> Option<MyLibrary> {
+    MyLibrary::from_cache_value(&state["my_lib"])
 }
 
-fn keys_from_state(state: &Value) -> Option<HashSet<(i64, u64)>> {
-    let arr = state["my_keys"].as_array()?;
-    let mut keys = HashSet::with_capacity(arr.len());
-    for pair in arr {
-        let oid = pair[0].as_i64()?;
-        let id = pair[1].as_u64()?;
-        keys.insert((oid, id));
-    }
-    Some(keys)
-}
-
-fn membership(raw: &Value, my_keys: Option<&HashSet<(i64, u64)>>) -> Option<bool> {
-    let keys = my_keys?;
-    Some(keys.contains(&(raw["owner_id"].as_i64()?, raw["id"].as_u64()?)))
+fn membership(raw: &Value, my_lib: Option<&MyLibrary>) -> Option<bool> {
+    Some(my_lib?.contains_track(raw))
 }
 
 fn dispatch_after_cache(state: &Value) -> Reply {
@@ -467,13 +703,15 @@ fn dispatch_after_cache(state: &Value) -> Reply {
     let caps = Caps::from_params(params);
     let uid = state["uid"].as_i64().ok_or("Missing user ID.")?;
     let page = parse_cursor(&params["cursor"])?;
-    let sequential = state["sequential"].as_bool().unwrap_or(true);
-    let my_keys = state["my_keys"].clone();
+    let auto_mode = playback_auto(state);
+    let grid = grid_tracks(state);
+    let my_lib = state["my_lib"].clone();
+    let cookies = state["cookie_keys"].clone();
 
     match source_op {
-        "browse" => start_browse(params["tab"].as_str().unwrap_or("home"), uid, page, caps, sequential, my_keys),
-        "detail" => start_detail(params["id"].as_str().ok_or("Missing item ID.")?, uid, page, caps, sequential, my_keys),
-        "search" => start_search(params["query"].as_str().unwrap_or_default().trim(), uid, page, caps, sequential, my_keys),
+        "browse" => start_browse(params["tab"].as_str().unwrap_or("home"), uid, page, caps, auto_mode, grid, my_lib, cookies),
+        "detail" => start_detail(params["id"].as_str().ok_or("Missing item ID.")?, uid, page, caps, auto_mode, grid, my_lib, cookies),
+        "search" => start_search(params["query"].as_str().unwrap_or_default().trim(), uid, page, caps, auto_mode, grid, my_lib, cookies),
         _ => Err("Unknown music-source method.".into()),
     }
 }
@@ -560,7 +798,8 @@ pub fn build_home_page(caps: Caps, playlists: Vec<Value>, albums: Vec<Value>, re
     reply
 }
 
-fn start_browse(tab: &str, uid: i64, page: u32, caps: Caps, sequential: bool, my_keys: Value) -> Reply {
+#[allow(clippy::too_many_arguments)]
+fn start_browse(tab: &str, uid: i64, page: u32, caps: Caps, auto_mode: bool, grid: bool, my_lib: Value, cookie_keys: Value) -> Reply {
     match tab {
         "home" => {
             if page != 0 {
@@ -575,7 +814,7 @@ fn start_browse(tab: &str, uid: i64, page: u32, caps: Caps, sequential: bool, my
                     ("offset".into(), "0".into()),
                 ],
             );
-            let st = json!({"uid": uid, "caps": caps_json(caps), "sequential": sequential});
+            let st = json!({"uid": uid, "caps": caps_json(caps), "playback_auto": auto_mode, "grid_tracks": grid, "cookie_keys": cookie_keys});
             call_vk_with_retry(spec, "home_playlists", st, caps.lang)
         }
         "library-tracks" => {
@@ -588,7 +827,8 @@ fn start_browse(tab: &str, uid: i64, page: u32, caps: Caps, sequential: bool, my
                 ],
             );
             let st = json!({
-                "uid": uid, "page": page, "all_liked": true, "caps": caps_json(caps), "sequential": sequential
+                "uid": uid, "page": page, "all_liked": true, "caps": caps_json(caps),
+                "playback_auto": auto_mode, "grid_tracks": grid, "cookie_keys": cookie_keys
             });
             call_vk_with_retry(spec, "tracks_page", st, caps.lang)
         }
@@ -604,7 +844,7 @@ fn start_browse(tab: &str, uid: i64, page: u32, caps: Caps, sequential: bool, my
                     ("count".into(), PAGE_SIZE.to_string()),
                 ],
             );
-            let st = json!({"uid": uid, "page": page, "force_album": is_album, "caps": caps_json(caps)});
+            let st = json!({"uid": uid, "page": page, "force_album": is_album, "caps": caps_json(caps), "cookie_keys": cookie_keys});
             call_vk_with_retry(spec, "playlists_page", st, caps.lang)
         }
         "explore" => {
@@ -616,7 +856,10 @@ fn start_browse(tab: &str, uid: i64, page: u32, caps: Caps, sequential: bool, my
                     ("count".into(), PAGE_SIZE.to_string()),
                 ],
             );
-            let st = json!({"uid": uid, "page": page, "caps": caps_json(caps), "sequential": sequential, "my_keys": my_keys});
+            let st = json!({
+                "uid": uid, "page": page, "caps": caps_json(caps), "playback_auto": auto_mode,
+                "grid_tracks": grid, "my_lib": my_lib, "cookie_keys": cookie_keys
+            });
             call_vk_with_retry(spec, "recs_page", st, caps.lang)
         }
         _ => Err("Unknown tab.".into()),
@@ -647,13 +890,11 @@ fn resume_home_playlists(state: &Value, v: &Value, lang: Lang) -> Reply {
     let uid = state["uid"].as_i64().unwrap_or(0);
     let allow = HostAllowlist::global();
     let playlists = match unwrap_http_reply(v) {
-        Ok(resp) => resp["items"]
-            .as_array()
-            .into_iter()
-            .flatten()
+        Ok(resp) => vk_rows(&resp)
+            .iter()
             .filter_map(|x| playlist_item(x, caps, allow, Some(false), Some(uid)))
             .collect::<Vec<_>>(),
-        Err(VkError::NotSignedIn | VkError::AuthExpired) if state["refreshed"] != true => {
+        Err(VkError::AuthExpired) if state["refreshed"] != true => {
             return maybe_refresh(VkError::AuthExpired, state, lang);
         }
         Err(_) => Vec::new(),
@@ -667,7 +908,10 @@ fn resume_home_playlists(state: &Value, v: &Value, lang: Lang) -> Reply {
             ("offset".into(), "0".into()),
         ],
     );
-    let next = json!({"uid": uid, "caps": state["caps"], "sequential": state["sequential"], "playlists": playlists});
+    let next = json!({
+        "uid": uid, "caps": state["caps"], "playback_auto": state["playback_auto"],
+        "grid_tracks": state["grid_tracks"], "playlists": playlists, "cookie_keys": state["cookie_keys"]
+    });
     call_vk_with_retry(spec, "home_albums", next, lang)
 }
 
@@ -678,10 +922,8 @@ fn resume_home_albums(state: &Value, v: &Value, lang: Lang) -> Reply {
     let albums = unwrap_http_reply(v)
         .ok()
         .map(|resp| {
-            resp["items"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            vk_rows(&resp)
+                .iter()
                 .filter_map(|x| playlist_item(x, caps, allow, Some(true), Some(uid)))
                 .collect::<Vec<_>>()
         })
@@ -691,8 +933,8 @@ fn resume_home_albums(state: &Value, v: &Value, lang: Lang) -> Reply {
         vec![("owner_id".into(), uid.to_string()), ("count".into(), "12".into()), ("offset".into(), "0".into())],
     );
     let next = json!({
-        "uid": uid, "caps": state["caps"], "sequential": state["sequential"],
-        "playlists": state["playlists"], "albums": albums
+        "uid": uid, "caps": state["caps"], "playback_auto": state["playback_auto"],
+        "playlists": state["playlists"], "albums": albums, "cookie_keys": state["cookie_keys"]
     });
     call_vk_with_retry(spec, "home_tracks", next, lang)
 }
@@ -700,15 +942,13 @@ fn resume_home_albums(state: &Value, v: &Value, lang: Lang) -> Reply {
 fn resume_home_tracks(state: &Value, v: &Value, _lang: Lang) -> Reply {
     let caps = Caps::from_params(&state["caps"]);
     let allow = HostAllowlist::global();
-    let sequential = state["sequential"].as_bool().unwrap_or(true);
+    let auto_mode = playback_auto(state);
     let tracks = unwrap_http_reply(v)
         .ok()
         .map(|resp| {
-            resp["items"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|x| track_item(x, caps, allow, Some(true), None, None, sequential))
+            vk_rows(&resp)
+                .iter()
+                .filter_map(|x| track_item_mode(x, caps, allow, Some(true), None, None, auto_mode))
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
@@ -726,36 +966,36 @@ fn resume_tracks_page(state: &Value, v: &Value, lang: Lang) -> Reply {
     let allow = HostAllowlist::global();
     let page = state["page"].as_u64().unwrap_or(0) as u32;
     let all_liked = state["all_liked"] == true;
-    let sequential = state["sequential"].as_bool().unwrap_or(true);
-    let keys = keys_from_state(state);
+    let auto_mode = playback_auto(state);
+    let lib = lib_from_state(state);
     let total = resp["count"].as_u64().unwrap_or(0);
-    let rows = resp["items"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let rows = vk_rows(&resp);
     let items: Vec<Value> = rows
         .iter()
         .filter_map(|x| {
-            let liked = if all_liked { Some(true) } else { membership(x, keys.as_ref()) };
-            track_item(x, caps, allow, liked, None, None, sequential)
+            let liked = if all_liked { Some(true) } else { membership(x, lib.as_ref()) };
+            track_item_mode(x, caps, allow, liked, None, None, auto_mode)
         })
         .collect();
     let more = !rows.is_empty() && u64::from(page.saturating_add(1).saturating_mul(PAGE_SIZE)) < total;
     let mut reply = json!({"items": items, "next_cursor": more.then(|| (page + 1).to_string())});
+    if grid_tracks(state) {
+        reply["layout"] = json!("grid");
+    }
     if all_liked && caps.liked_collection {
         reply["liked_collection"] = json!(true);
     }
     if caps.action_labels {
         reply["action_labels"] = locale::action_labels(caps.lang);
     }
-    // Cache full library IDs when small enough so playlists/search show accurate hearts without extra calls.
     if all_liked && page == 0 && total == rows.len() as u64 && total <= 1000 {
-        let pairs: Vec<Value> = rows
-            .iter()
-            .filter_map(|r| Some(json!([r["owner_id"].as_i64()?, r["id"].as_u64()?])))
-            .collect();
+        let mut cache_lib = MyLibrary::default();
+        cache_lib.extend_from_rows(rows);
         return Ok(json!({
             "$call": {
                 "method": "storage.set",
                 "on_error": true,
-                "params": {"area": "cache", "key": MY_TRACKS_CACHE_KEY, "value": {"keys": pairs}},
+                "params": {"area": "cache", "key": MY_TRACKS_CACHE_KEY, "value": cache_lib.to_cache_value()},
                 "state": {"op": "emit_reply", "reply": reply}
             }
         }));
@@ -774,7 +1014,7 @@ fn resume_playlists_page(state: &Value, v: &Value, lang: Lang) -> Reply {
     let page = state["page"].as_u64().unwrap_or(0) as u32;
     let force_album = state["force_album"].as_bool();
     let total = resp["count"].as_u64().unwrap_or(0);
-    let rows = resp["items"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let rows = vk_rows(&resp);
     let items: Vec<Value> = rows.iter().filter_map(|x| playlist_item(x, caps, allow, force_album, Some(uid))).collect();
     let more = !rows.is_empty() && u64::from(page.saturating_add(1).saturating_mul(PAGE_SIZE)) < total;
     let mut reply = json!({"items": items, "layout": "grid", "next_cursor": more.then(|| (page + 1).to_string())});
@@ -795,28 +1035,32 @@ fn resume_recs_page(state: &Value, v: &Value, lang: Lang) -> Reply {
     let caps = Caps::from_params(&state["caps"]);
     let allow = HostAllowlist::global();
     let page = state["page"].as_u64().unwrap_or(0) as u32;
-    let sequential = state["sequential"].as_bool().unwrap_or(true);
-    let keys = keys_from_state(state);
-    let rows = resp["items"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let auto_mode = playback_auto(state);
+    let lib = lib_from_state(state);
+    let rows = vk_rows(&resp);
     let items: Vec<Value> = rows
         .iter()
-        .filter_map(|x| track_item(x, caps, allow, membership(x, keys.as_ref()), None, None, sequential))
+        .filter_map(|x| track_item_mode(x, caps, allow, membership(x, lib.as_ref()), None, None, auto_mode))
         .collect();
     let more = rows.len() >= PAGE_SIZE as usize;
     let mut reply = json!({"items": items, "next_cursor": more.then(|| (page + 1).to_string())});
+    if grid_tracks(state) {
+        reply["layout"] = json!("grid");
+    }
     if caps.action_labels {
         reply["action_labels"] = locale::action_labels(caps.lang);
     }
     Ok(reply)
 }
 
-fn start_detail(id: &str, uid: i64, page: u32, caps: Caps, sequential: bool, my_keys: Value) -> Reply {
+#[allow(clippy::too_many_arguments)]
+fn start_detail(id: &str, uid: i64, page: u32, caps: Caps, auto_mode: bool, grid: bool, my_lib: Value, cookie_keys: Value) -> Reply {
     if let Some(tab) = id.strip_prefix("tab:") {
-        return start_browse(tab, uid, page, caps, sequential, my_keys);
+        return start_browse(tab, uid, page, caps, auto_mode, grid, my_lib, cookie_keys);
     }
     if let Some(rest) = id.strip_prefix("find:") {
         let (kind, term) = rest.split_once(':').ok_or("Invalid search link.")?;
-        return start_search_kind(kind, term, uid, page, caps, sequential, my_keys);
+        return start_search_kind(kind, term, uid, page, caps, auto_mode, grid, my_lib, cookie_keys);
     }
     if let Some(artist_id) = id.strip_prefix("songs:").filter(|s| valid_artist_id(s)) {
         let spec = api_spec(
@@ -827,7 +1071,10 @@ fn start_detail(id: &str, uid: i64, page: u32, caps: Caps, sequential: bool, my_
                 ("count".into(), PAGE_SIZE.to_string()),
             ],
         );
-        let st = json!({"uid": uid, "page": page, "all_liked": false, "caps": caps_json(caps), "sequential": sequential, "my_keys": my_keys});
+        let st = json!({
+            "uid": uid, "page": page, "all_liked": false, "caps": caps_json(caps),
+            "playback_auto": auto_mode, "grid_tracks": grid, "my_lib": my_lib, "cookie_keys": cookie_keys
+        });
         return call_vk_with_retry(spec, "tracks_page", st, caps.lang);
     }
     if let Some(artist_id) = id.strip_prefix("records:").filter(|s| valid_artist_id(s)) {
@@ -839,7 +1086,7 @@ fn start_detail(id: &str, uid: i64, page: u32, caps: Caps, sequential: bool, my_
                 ("count".into(), PAGE_SIZE.to_string()),
             ],
         );
-        let st = json!({"uid": uid, "page": page, "force_album": true, "caps": caps_json(caps)});
+        let st = json!({"uid": uid, "page": page, "force_album": true, "caps": caps_json(caps), "cookie_keys": cookie_keys});
         return call_vk_with_retry(spec, "playlists_page", st, caps.lang);
     }
     if let Some(owner_str) = id.strip_prefix("owner:") {
@@ -854,7 +1101,7 @@ fn start_detail(id: &str, uid: i64, page: u32, caps: Caps, sequential: bool, my_
         );
         let st = json!({
             "uid": uid, "page": page, "all_liked": owner_id == uid, "caps": caps_json(caps),
-            "sequential": sequential, "my_keys": my_keys
+            "playback_auto": auto_mode, "grid_tracks": grid, "my_lib": my_lib, "cookie_keys": cookie_keys
         });
         return call_vk_with_retry(spec, "tracks_page", st, caps.lang);
     }
@@ -871,7 +1118,8 @@ fn start_detail(id: &str, uid: i64, page: u32, caps: Caps, sequential: bool, my_
         let st = json!({
             "uid": uid, "page": page, "pl_id": pl.to_item_id(), "owner_id": pl.owner_id,
             "playlist_id": pl.id, "access_key": pl.access_key, "is_album": pl.is_album,
-            "caps": caps_json(caps), "sequential": sequential, "my_keys": my_keys
+            "caps": caps_json(caps), "playback_auto": auto_mode, "grid_tracks": grid,
+            "my_lib": my_lib, "cookie_keys": cookie_keys
         });
         return call_vk_with_retry(api_spec("audio.get", params), "pl_tracks", st, caps.lang);
     }
@@ -879,7 +1127,7 @@ fn start_detail(id: &str, uid: i64, page: u32, caps: Caps, sequential: bool, my_
         let spec = api_spec("audio.getById", vec![("audios".into(), track.to_vk_param())]);
         let st = json!({
             "uid": uid, "track_seed": format!("{}_{}", track.owner_id, track.id),
-            "caps": caps_json(caps), "sequential": sequential, "my_keys": my_keys
+            "caps": caps_json(caps), "playback_auto": auto_mode, "my_lib": my_lib, "cookie_keys": cookie_keys
         });
         return call_vk_with_retry(spec, "track_info", st, caps.lang);
     }
@@ -893,11 +1141,17 @@ fn start_detail(id: &str, uid: i64, page: u32, caps: Caps, sequential: bool, my_
                     ("count".into(), PAGE_SIZE.to_string()),
                 ],
             );
-            let st = json!({"uid": uid, "page": page, "all_liked": false, "caps": caps_json(caps), "sequential": sequential, "my_keys": my_keys});
+            let st = json!({
+                "uid": uid, "page": page, "all_liked": false, "caps": caps_json(caps),
+                "playback_auto": auto_mode, "grid_tracks": grid, "my_lib": my_lib, "cookie_keys": cookie_keys
+            });
             return call_vk_with_retry(spec, "tracks_page", st, caps.lang);
         }
         let spec = api_spec("audio.getArtistById", vec![("artist_id".into(), artist_id.to_owned())]);
-        let st = json!({"uid": uid, "artist_id": artist_id, "caps": caps_json(caps), "sequential": sequential, "my_keys": my_keys});
+        let st = json!({
+            "uid": uid, "artist_id": artist_id, "caps": caps_json(caps),
+            "playback_auto": auto_mode, "my_lib": my_lib, "cookie_keys": cookie_keys
+        });
         return call_vk_with_retry(spec, "artist_info", st, caps.lang);
     }
     Err("Unknown item ID.".into())
@@ -929,15 +1183,15 @@ fn resume_pl_meta(state: &Value, v: &Value, _lang: Lang) -> Reply {
     Ok(format_playlist_reply(state, &state["tracks_resp"], meta.as_ref()))
 }
 
-fn format_playlist_reply(state: &Value, tracks_resp: &Value, meta: Option<&Value>) -> Value {
+pub fn format_playlist_reply(state: &Value, tracks_resp: &Value, meta: Option<&Value>) -> Value {
     let caps = Caps::from_params(&state["caps"]);
     let allow = HostAllowlist::global();
     let uid = state["uid"].as_i64().unwrap_or(0);
     let page = state["page"].as_u64().unwrap_or(0) as u32;
-    let sequential = state["sequential"].as_bool().unwrap_or(true);
+    let auto_mode = playback_auto(state);
     let is_album = state["is_album"] == true;
     let pl_id = state["pl_id"].as_str().unwrap_or_default();
-    let keys = keys_from_state(state);
+    let lib = lib_from_state(state);
 
     let pl_obj = meta.and_then(|v| {
         if v["playlist"].is_object() {
@@ -963,19 +1217,31 @@ fn format_playlist_reply(state: &Value, tracks_resp: &Value, meta: Option<&Value
         artwork: artwork.as_deref(),
         year,
         artist: album_artist.as_deref(),
+        is_album,
     });
     let total = tracks_resp["count"].as_u64().unwrap_or(0);
-    let rows = tracks_resp["items"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let rows = vk_rows(tracks_resp);
     let base_idx = page.saturating_mul(PAGE_SIZE) as u16;
     let items: Vec<Value> = rows
         .iter()
         .enumerate()
         .filter_map(|(i, x)| {
-            track_item(x, caps, allow, membership(x, keys.as_ref()), Some(base_idx.saturating_add(i as u16 + 1)), override_info, sequential)
+            track_item_mode(
+                x,
+                caps,
+                allow,
+                membership(x, lib.as_ref()),
+                Some(base_idx.saturating_add(i as u16 + 1)),
+                override_info,
+                auto_mode,
+            )
         })
         .collect();
     let more = !rows.is_empty() && u64::from(page.saturating_add(1).saturating_mul(PAGE_SIZE)) < total;
     let mut reply = json!({"items": items, "next_cursor": more.then(|| (page + 1).to_string())});
+    if grid_tracks(state) {
+        reply["layout"] = json!("grid");
+    }
     if page == 0
         && caps.links
         && let Some(obj) = pl_obj
@@ -1004,7 +1270,7 @@ fn format_playlist_reply(state: &Value, tracks_resp: &Value, meta: Option<&Value
 fn resume_artist_info(state: &Value, v: &Value, lang: Lang) -> Reply {
     let artist_data = match unwrap_http_reply(v) {
         Ok(r) => r,
-        Err(VkError::NotSignedIn | VkError::AuthExpired) if state["refreshed"] != true => {
+        Err(VkError::AuthExpired) if state["refreshed"] != true => {
             return maybe_refresh(VkError::AuthExpired, state, lang);
         }
         Err(_) => Value::Null,
@@ -1037,8 +1303,8 @@ fn resume_artist_top_albums(state: &Value, v: &Value, _lang: Lang) -> Reply {
     let allow = HostAllowlist::global();
     let uid = state["uid"].as_i64().unwrap_or(0);
     let artist_id = state["artist_id"].as_str().unwrap_or_default();
-    let sequential = state["sequential"].as_bool().unwrap_or(true);
-    let keys = keys_from_state(state);
+    let auto_mode = playback_auto(state);
+    let lib = lib_from_state(state);
     let mut p = Page::default();
     let raw = &state["artist_data"];
     let a = if raw["artist"].is_object() { &raw["artist"] } else { raw };
@@ -1051,11 +1317,9 @@ fn resume_artist_top_albums(state: &Value, v: &Value, _lang: Lang) -> Reply {
             p.subject(item);
         }
     }
-    let tracks: Vec<Value> = state["tracks_data"]["items"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|x| track_item(x, caps, allow, membership(x, keys.as_ref()), None, None, sequential))
+    let tracks: Vec<Value> = vk_rows(&state["tracks_data"])
+        .iter()
+        .filter_map(|x| track_item_mode(x, caps, allow, membership(x, lib.as_ref()), None, None, auto_mode))
         .collect();
     if !tracks.is_empty() {
         let label = caps.lang.text("Популярные треки", "Popular tracks");
@@ -1064,10 +1328,8 @@ fn resume_artist_top_albums(state: &Value, v: &Value, _lang: Lang) -> Reply {
         }
         p.section(label, Layout::Rows, tracks);
     }
-    let albums: Vec<Value> = albums_data["items"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let albums: Vec<Value> = vk_rows(&albums_data)
+        .iter()
         .filter_map(|x| playlist_item(x, caps, allow, Some(true), Some(uid)))
         .collect();
     if !albums.is_empty() {
@@ -1091,24 +1353,27 @@ fn resume_track_info(state: &Value, v: &Value, lang: Lang) -> Reply {
     };
     let caps = Caps::from_params(&state["caps"]);
     let allow = HostAllowlist::global();
-    let sequential = state["sequential"].as_bool().unwrap_or(true);
-    let keys = keys_from_state(state);
+    let auto_mode = playback_auto(state);
+    let lib = lib_from_state(state);
     let raw = resp.as_array().and_then(|arr| arr.first()).ok_or_else(|| VkError::NotFound.message(lang))?;
-    let mut item = track_item(raw, caps, allow, membership(raw, keys.as_ref()), None, None, sequential)
+    let mut item = track_item_mode(raw, caps, allow, membership(raw, lib.as_ref()), None, None, auto_mode)
         .ok_or_else(|| VkError::NotFound.message(lang))?;
     item["open"] = json!(false);
     let seed = state["track_seed"].as_str().unwrap_or_default().to_owned();
     let mut next = state.clone();
     next["subject_item"] = item;
-    let spec = api_spec("audio.getRecommendations", vec![("target_audio".into(), seed), ("offset".into(), "0".into()), ("count".into(), "10".into())]);
+    let spec = api_spec(
+        "audio.getRecommendations",
+        vec![("target_audio".into(), seed), ("offset".into(), "0".into()), ("count".into(), "10".into())],
+    );
     call_vk_with_retry(spec, "track_similar", next, lang)
 }
 
 fn resume_track_similar(state: &Value, v: &Value, _lang: Lang) -> Reply {
     let caps = Caps::from_params(&state["caps"]);
     let allow = HostAllowlist::global();
-    let sequential = state["sequential"].as_bool().unwrap_or(true);
-    let keys = keys_from_state(state);
+    let auto_mode = playback_auto(state);
+    let lib = lib_from_state(state);
     let item = state["subject_item"].clone();
     let mut p = Page::default();
     if caps.links {
@@ -1125,11 +1390,9 @@ fn resume_track_similar(state: &Value, v: &Value, _lang: Lang) -> Reply {
         p.section(caps.lang.text("Трек", "Track"), Layout::Rows, [item]);
     }
     if let Ok(rec) = unwrap_http_reply(v) {
-        let rows: Vec<Value> = rec["items"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|x| track_item(x, caps, allow, membership(x, keys.as_ref()), None, None, sequential))
+        let rows: Vec<Value> = vk_rows(&rec)
+            .iter()
+            .filter_map(|x| track_item_mode(x, caps, allow, membership(x, lib.as_ref()), None, None, auto_mode))
             .collect();
         if !rows.is_empty() {
             p.section(caps.lang.text("Похожие треки", "Similar tracks"), Layout::Rows, rows);
@@ -1142,7 +1405,8 @@ fn resume_track_similar(state: &Value, v: &Value, _lang: Lang) -> Reply {
     Ok(reply)
 }
 
-fn start_search(query: &str, uid: i64, page: u32, caps: Caps, sequential: bool, my_keys: Value) -> Reply {
+#[allow(clippy::too_many_arguments)]
+fn start_search(query: &str, uid: i64, page: u32, caps: Caps, auto_mode: bool, grid: bool, my_lib: Value, cookie_keys: Value) -> Reply {
     if query.is_empty() || query.chars().count() > 512 || query.chars().any(char::is_control) {
         return Ok(json!({"items": [], "next_cursor": null}));
     }
@@ -1159,7 +1423,7 @@ fn start_search(query: &str, uid: i64, page: u32, caps: Caps, sequential: bool, 
                 ("offset".into(), "0".into()),
             ],
         );
-        let st = json!({"uid": uid, "caps": caps_json(caps), "sequential": sequential});
+        let st = json!({"uid": uid, "caps": caps_json(caps), "playback_auto": auto_mode, "cookie_keys": cookie_keys});
         return call_vk_with_retry(spec, "coll_playlists", st, caps.lang);
     }
     if let Some(target) = parse_link_or_id(query) {
@@ -1169,26 +1433,31 @@ fn start_search(query: &str, uid: i64, page: u32, caps: Caps, sequential: bool, 
             LinkTarget::Artist(a) => format!("artist:{a}"),
             LinkTarget::OwnerLibrary(o) => format!("owner:{o}"),
         };
-        return start_detail(&id, uid, page, caps, sequential, my_keys);
+        return start_detail(&id, uid, page, caps, auto_mode, grid, my_lib, cookie_keys);
     }
     let prefixes = ["track:", "artist:", "album:", "playlist:", "lyrics:"];
     if let Some((prefix, rest)) = query.split_once(':')
         && prefixes.contains(&format!("{prefix}:").as_str())
     {
-        return start_search_kind(prefix, rest.trim(), uid, page, caps, sequential, my_keys);
+        return start_search_kind(prefix, rest.trim(), uid, page, caps, auto_mode, grid, my_lib, cookie_keys);
     }
     if caps.links && page == 0 {
         let spec = api_spec(
             "audio.search",
-            vec![("q".into(), query.to_owned()), ("offset".into(), "0".into()), ("count".into(), "6".into()), ("auto_complete".into(), "1".into())],
+            vec![
+                ("q".into(), query.to_owned()),
+                ("offset".into(), "0".into()),
+                ("count".into(), "6".into()),
+                ("auto_complete".into(), "1".into()),
+            ],
         );
         let st = json!({
-            "uid": uid, "query": query, "caps": caps_json(caps), "sequential": sequential,
-            "my_keys": my_keys, "groups": {}
+            "uid": uid, "query": query, "caps": caps_json(caps), "playback_auto": auto_mode,
+            "my_lib": my_lib, "groups": {}, "cookie_keys": cookie_keys
         });
         return call_vk_with_retry(spec, "mixed_tracks", st, caps.lang);
     }
-    start_search_kind("track", query, uid, page, caps, sequential, my_keys)
+    start_search_kind("track", query, uid, page, caps, auto_mode, grid, my_lib, cookie_keys)
 }
 
 fn resume_coll_playlists(state: &Value, v: &Value, lang: Lang) -> Reply {
@@ -1199,7 +1468,7 @@ fn resume_coll_playlists(state: &Value, v: &Value, lang: Lang) -> Reply {
     let mut playlists = Vec::new();
     match unwrap_http_reply(v) {
         Ok(resp) => {
-            for row in resp["items"].as_array().into_iter().flatten() {
+            for row in vk_rows(&resp) {
                 if let Some(item) = playlist_item(row, caps, allow, None, Some(uid)) {
                     if item["kind"] == "album" {
                         albums.push(item);
@@ -1209,29 +1478,30 @@ fn resume_coll_playlists(state: &Value, v: &Value, lang: Lang) -> Reply {
                 }
             }
         }
-        Err(VkError::NotSignedIn | VkError::AuthExpired) if state["refreshed"] != true => {
+        Err(VkError::AuthExpired) if state["refreshed"] != true => {
             return maybe_refresh(VkError::AuthExpired, state, lang);
         }
         Err(_) => (),
     }
     let spec = api_spec("audio.get", vec![("owner_id".into(), uid.to_string()), ("count".into(), "24".into()), ("offset".into(), "0".into())]);
-    let next = json!({"uid": uid, "caps": state["caps"], "sequential": state["sequential"], "albums": albums, "playlists": playlists});
+    let next = json!({
+        "uid": uid, "caps": state["caps"], "playback_auto": state["playback_auto"],
+        "albums": albums, "playlists": playlists, "cookie_keys": state["cookie_keys"]
+    });
     call_vk_with_retry(spec, "coll_tracks", next, lang)
 }
 
 fn resume_coll_tracks(state: &Value, v: &Value, _lang: Lang) -> Reply {
     let caps = Caps::from_params(&state["caps"]);
     let allow = HostAllowlist::global();
-    let sequential = state["sequential"].as_bool().unwrap_or(true);
+    let auto_mode = playback_auto(state);
     let mut p = Page::default();
     p.section(caps.lang.text("Альбомы", "Albums"), Layout::Grid, state["albums"].as_array().cloned().unwrap_or_default());
     p.section(caps.lang.text("Плейлисты", "Playlists"), Layout::Grid, state["playlists"].as_array().cloned().unwrap_or_default());
     if let Ok(resp) = unwrap_http_reply(v) {
-        let tracks: Vec<Value> = resp["items"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|x| track_item(x, caps, allow, Some(true), None, None, sequential))
+        let tracks: Vec<Value> = vk_rows(&resp)
+            .iter()
+            .filter_map(|x| track_item_mode(x, caps, allow, Some(true), None, None, auto_mode))
             .collect();
         p.section(caps.lang.text("Мои треки", "My tracks"), Layout::Rows, tracks);
     }
@@ -1246,17 +1516,15 @@ fn resume_mixed_step(state: &Value, v: &Value, lang: Lang, kind: &str) -> Reply 
     let caps = Caps::from_params(&state["caps"]);
     let allow = HostAllowlist::global();
     let uid = state["uid"].as_i64().unwrap_or(0);
-    let sequential = state["sequential"].as_bool().unwrap_or(true);
-    let keys = keys_from_state(state);
+    let auto_mode = playback_auto(state);
+    let lib = lib_from_state(state);
     let mut groups = state["groups"].clone();
     match unwrap_http_reply(v) {
         Ok(resp) => {
-            let items: Vec<Value> = resp["items"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            let items: Vec<Value> = vk_rows(&resp)
+                .iter()
                 .filter_map(|x| match kind {
-                    "track" => track_item(x, caps, allow, membership(x, keys.as_ref()), None, None, sequential),
+                    "track" => track_item_mode(x, caps, allow, membership(x, lib.as_ref()), None, None, auto_mode),
                     "album" => playlist_item(x, caps, allow, Some(true), Some(uid)),
                     "artist" => artist_item(x, allow),
                     _ => playlist_item(x, caps, allow, Some(false), Some(uid)),
@@ -1264,7 +1532,7 @@ fn resume_mixed_step(state: &Value, v: &Value, lang: Lang, kind: &str) -> Reply 
                 .collect();
             groups[kind] = Value::Array(items);
         }
-        Err(VkError::NotSignedIn | VkError::AuthExpired) if kind == "track" && state["refreshed"] != true => {
+        Err(VkError::AuthExpired) if kind == "track" && state["refreshed"] != true => {
             return maybe_refresh(VkError::AuthExpired, state, lang);
         }
         Err(_) => (),
@@ -1308,7 +1576,8 @@ fn finish_mixed(groups: &Value, query: &str, caps: Caps) -> Value {
     reply
 }
 
-fn start_search_kind(kind: &str, term: &str, uid: i64, page: u32, caps: Caps, sequential: bool, my_keys: Value) -> Reply {
+#[allow(clippy::too_many_arguments)]
+fn start_search_kind(kind: &str, term: &str, uid: i64, page: u32, caps: Caps, auto_mode: bool, grid: bool, my_lib: Value, cookie_keys: Value) -> Reply {
     if term.is_empty() {
         let mut reply = json!({"items": [], "next_cursor": null});
         if caps.categories {
@@ -1317,8 +1586,8 @@ fn start_search_kind(kind: &str, term: &str, uid: i64, page: u32, caps: Caps, se
         }
         return Ok(reply);
     }
-    let (method, grid) = match kind {
-        "track" | "lyrics" => ("audio.search", false),
+    let (method, is_grid) = match kind {
+        "track" | "lyrics" => ("audio.search", grid),
         "album" => ("audio.searchAlbums", true),
         "artist" => ("audio.searchArtists", true),
         "playlist" => ("audio.searchPlaylists", true),
@@ -1335,8 +1604,8 @@ fn start_search_kind(kind: &str, term: &str, uid: i64, page: u32, caps: Caps, se
         _ => (),
     }
     let st = json!({
-        "uid": uid, "kind": kind, "grid": grid, "page": page,
-        "caps": caps_json(caps), "sequential": sequential, "my_keys": my_keys
+        "uid": uid, "kind": kind, "grid": is_grid, "page": page,
+        "caps": caps_json(caps), "playback_auto": auto_mode, "my_lib": my_lib, "cookie_keys": cookie_keys
     });
     call_vk_with_retry(api_spec(method, params), "search_kind_done", st, caps.lang)
 }
@@ -1351,17 +1620,17 @@ fn resume_search_kind(state: &Value, v: &Value, lang: Lang) -> Reply {
     let uid = state["uid"].as_i64().unwrap_or(0);
     let kind = state["kind"].as_str().unwrap_or("track");
     let page = state["page"].as_u64().unwrap_or(0) as u32;
-    let sequential = state["sequential"].as_bool().unwrap_or(true);
-    let keys = keys_from_state(state);
+    let auto_mode = playback_auto(state);
+    let lib = lib_from_state(state);
     let total = resp["count"].as_u64().unwrap_or(0);
-    let rows = resp["items"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let rows = vk_rows(&resp);
     let items: Vec<Value> = rows
         .iter()
         .filter_map(|x| match kind {
             "album" => playlist_item(x, caps, allow, Some(true), Some(uid)),
             "playlist" => playlist_item(x, caps, allow, Some(false), Some(uid)),
             "artist" => artist_item(x, allow),
-            _ => track_item(x, caps, allow, membership(x, keys.as_ref()), None, None, sequential),
+            _ => track_item_mode(x, caps, allow, membership(x, lib.as_ref()), None, None, auto_mode),
         })
         .collect();
     let more = !rows.is_empty() && u64::from(page.saturating_add(1).saturating_mul(PAGE_SIZE)) < total;
@@ -1379,7 +1648,8 @@ fn resume_search_kind(state: &Value, v: &Value, lang: Lang) -> Reply {
     Ok(reply)
 }
 
-fn start_metadata(params: &Value, caps: Caps, sequential: bool) -> Reply {
+fn start_metadata(params: &Value, auto_mode: bool, cookie_keys: Value) -> Reply {
+    let caps = Caps::from_params(params);
     let ids = params["ids"].as_array().ok_or("Missing track IDs.")?;
     if !(1..=MAX_PLAYLIST_ITEMS as usize).contains(&ids.len()) {
         return Err("Expected 1 to 100 tracks.".into());
@@ -1389,7 +1659,7 @@ fn start_metadata(params: &Value, caps: Caps, sequential: bool) -> Reply {
     if pairs.is_empty() {
         return Ok(Value::Array(vec![Value::Null; ids.len()]));
     }
-    let st = json!({"ids": ids, "caps": caps_json(caps), "sequential": sequential});
+    let st = json!({"ids": ids, "caps": caps_json(caps), "playback_auto": auto_mode, "cookie_keys": cookie_keys});
     call_vk_with_retry(api_spec("audio.getById", vec![("audios".into(), pairs.join(","))]), "metadata_done", st, caps.lang)
 }
 
@@ -1400,7 +1670,7 @@ fn resume_metadata(state: &Value, v: &Value, lang: Lang) -> Reply {
     };
     let caps = Caps::from_params(&state["caps"]);
     let allow = HostAllowlist::global();
-    let sequential = state["sequential"].as_bool().unwrap_or(true);
+    let sequential = !playback_auto(state);
     let rows = resp.as_array().map(Vec::as_slice).unwrap_or_default();
     let liked = caps.known_liked.then_some(true);
     let ids = state["ids"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -1426,10 +1696,16 @@ fn resume_metadata(state: &Value, v: &Value, lang: Lang) -> Reply {
     Ok(Value::Array(out))
 }
 
-fn start_resolve(params: &Value, caps: Caps, sequential: bool) -> Reply {
+fn start_resolve(params: &Value, auto_mode: bool, cookie_keys: Value) -> Reply {
+    let caps = Caps::from_params(params);
     let id_str = params["id"].as_str().ok_or("Missing track ID.")?;
-    let tid = VkTrackId::parse_item_id(id_str).ok_or("Invalid VK track ID.")?;
-    let st = json!({"caps": caps_json(caps), "sequential": sequential});
+    let (tid, forced_seq) = VkTrackId::parse_item_id_with_mode(id_str).ok_or("Invalid VK track ID.")?;
+    let st = json!({
+        "caps": caps_json(caps),
+        "playback_auto": auto_mode,
+        "forced_seq": forced_seq,
+        "cookie_keys": cookie_keys
+    });
     call_vk_with_retry(api_spec("audio.getById", vec![("audios".into(), tid.to_vk_param())]), "resolve_done", st, caps.lang)
 }
 
@@ -1440,7 +1716,6 @@ fn resume_resolve(state: &Value, v: &Value, lang: Lang) -> Reply {
     };
     let caps = Caps::from_params(&state["caps"]);
     let allow = HostAllowlist::global();
-    let sequential = state["sequential"].as_bool().unwrap_or(true);
     let Some(raw) = resp.as_array().and_then(|arr| arr.first()) else {
         return Ok(json!({"unavailable": true}));
     };
@@ -1461,16 +1736,24 @@ fn resume_resolve(state: &Value, v: &Value, lang: Lang) -> Reply {
         };
         return Err(msg);
     }
+    let forced_seq = state["forced_seq"].as_bool();
+    let sequential = forced_seq.unwrap_or(!playback_auto(state));
     let Some(mut meta) = stream_metadata(raw, caps, allow, None, sequential) else {
         return Ok(json!({"unavailable": true}));
     };
-    meta["url"] = json!(url);
     meta["extension"] = json!(ext);
-    if !sequential {
-        // Verify with honeyamp 0.5.0 `http.probe_audio` before promising Range seeking.
-        let next = json!({"op": "resolve_probed", "meta": meta, "stream_details": caps.stream_details, "lang": lang_code(lang)});
+    if forced_seq != Some(true) && playback_auto(state) {
+        // Leave the temporary signed URL out of `state`; honeyamp echoes it back in `result.url`.
+        let next = json!({
+            "op": "resolve_probed",
+            "meta": meta,
+            "forced_seq": forced_seq,
+            "stream_details": caps.stream_details,
+            "lang": lang_code(lang)
+        });
         return Ok(probe_audio_call(&url, next));
     }
+    meta["url"] = json!(url);
     let mut reply = json!({"stream": meta});
     if !caps.stream_details {
         strip_stream_details(&mut reply);
@@ -1478,14 +1761,30 @@ fn resume_resolve(state: &Value, v: &Value, lang: Lang) -> Reply {
     Ok(reply)
 }
 
-fn resume_resolve_probed(state: &Value, v: &Value) -> Reply {
-    let mut meta = state["meta"].clone();
-    let seekable = v["error"].is_null() && v["result"]["seekable"] == true;
-    if !seekable {
-        return Err("VK CDN node does not support HTTP Range seeking. Turn off 'Enable HTTP Range seeking' in VK Music settings.".into());
+fn resume_resolve_probed(state: &Value, v: &Value, lang: Lang) -> Reply {
+    if let Some(err) = v.get("error").filter(|e| e.is_object()) {
+        return Err(VkError::from_host_error(err).message(lang));
     }
-    if let Some(m) = meta.as_object_mut() {
-        m.remove("sequential");
+    let result = &v["result"];
+    let url = result["url"].as_str().ok_or_else(|| VkError::InvalidResponse.message(lang))?;
+    let seekable = result["seekable"].as_bool().unwrap_or(false);
+    let forced_seq = state["forced_seq"].as_bool();
+    if forced_seq == Some(false) && !seekable {
+        return Err(lang
+            .text(
+                "Узел CDN ВК не поддерживает перемотку Range/ETag. Переключите «Режим перемотки» на «Последовательный».",
+                "VK CDN node does not support Range/ETag seeking. Switch playback mode to Sequential.",
+            )
+            .into());
+    }
+    let mut meta = state["meta"].clone();
+    meta["url"] = json!(url);
+    if seekable {
+        if let Some(m) = meta.as_object_mut() {
+            m.remove("sequential");
+        }
+    } else {
+        meta["sequential"] = json!(true);
     }
     let mut reply = json!({"stream": meta});
     if state["stream_details"] != true {
@@ -1494,32 +1793,160 @@ fn resume_resolve_probed(state: &Value, v: &Value) -> Reply {
     Ok(reply)
 }
 
-fn start_radio(params: &Value, caps: Caps, sequential: bool) -> Reply {
-    let cursor = params["cursor"].as_str().ok_or("Missing radio cursor.")?;
-    let (seed, offset, fetch_count, emit_limit, next_base): (Option<String>, u32, u32, usize, String) =
-        if cursor == "start:recom" {
-            (None, 0, 5, 1, "recom".into())
-        } else if let Some(rest) = cursor.strip_prefix("recom:") {
-            (None, rest.parse::<u32>().map_err(|_| "Invalid radio cursor.")?, 20, 20, "recom".into())
-        } else if let Some(s) = cursor.strip_prefix("start:track:") {
-            let tid = VkTrackId::parse_vk_pair(s).ok_or("Invalid radio seed.")?;
-            (Some(format!("{}_{}", tid.owner_id, tid.id)), 0, 5, 1, format!("seed:{}_{}", tid.owner_id, tid.id))
-        } else if let Some(rest) = cursor.strip_prefix("seed:") {
-            let (s, off_s) = rest.rsplit_once(':').ok_or("Invalid radio cursor.")?;
-            let tid = VkTrackId::parse_vk_pair(s).ok_or("Invalid radio cursor.")?;
-            (Some(format!("{}_{}", tid.owner_id, tid.id)), off_s.parse::<u32>().map_err(|_| "Invalid radio cursor.")?, 20, 20, format!("seed:{}_{}", tid.owner_id, tid.id))
-        } else {
-            return Err("Invalid radio cursor.".into());
+pub(crate) fn collect_radio_items(
+    rows: &[Value],
+    caps: Caps,
+    allow: &HostAllowlist,
+    sequential: bool,
+    emit_limit: usize,
+    tag_mode: bool,
+) -> (Vec<Value>, u32) {
+    let mut items = Vec::new();
+    let mut consumed = 0u32;
+    let mut fallback: Option<(u32, Value)> = None;
+    for raw in rows {
+        consumed += 1;
+        if let Some(tid) = mapping::track_id_from_value(raw)
+            && raw["content_restricted"].as_u64().is_none_or(|c| c == 0)
+            && let Some(meta) = stream_metadata(raw, caps, allow, None, sequential)
+        {
+            let id = if tag_mode { tid.to_radio_item_id(sequential) } else { tid.to_item_id() };
+            let entry = json!({"id": id, "stream": meta});
+            if is_playable_track(raw) {
+                items.push(entry);
+                if items.len() >= emit_limit {
+                    break;
+                }
+            } else if fallback.is_none() {
+                fallback = Some((consumed, entry));
+            }
+        }
+    }
+    if items.is_empty()
+        && let Some((idx, entry)) = fallback
+    {
+        return (vec![entry], idx);
+    }
+    (items, consumed)
+}
+
+fn parse_radio_cursor(cursor: &str) -> Result<(Option<String>, u32, u32, usize, String, Option<bool>), String> {
+    if cursor == "start:recom" {
+        return Ok((None, 0, RADIO_FETCH_COUNT, 1, "recom".into(), None));
+    }
+    if let Some(rest) = cursor.strip_prefix("recom:") {
+        let (off_s, mode) = match rest.rsplit_once(':') {
+            Some((o, "r")) => (o, Some(false)),
+            Some((o, "s")) => (o, Some(true)),
+            _ => (rest, None),
         };
+        let off = off_s.parse::<u32>().map_err(|_| "Invalid radio cursor.")?;
+        return Ok((None, off, RADIO_FETCH_COUNT, RADIO_FETCH_COUNT as usize, "recom".into(), mode));
+    }
+    if let Some(s) = cursor.strip_prefix("start:track:") {
+        let (tid, _) = VkTrackId::parse_item_id_with_mode(&format!("track:{s}"))
+            .or_else(|| VkTrackId::parse_vk_pair(s).map(|t| (t, None)))
+            .ok_or("Invalid radio seed.")?;
+        let pair = format!("{}_{}", tid.owner_id, tid.id);
+        return Ok((Some(pair.clone()), 0, RADIO_FETCH_COUNT, 1, format!("seed:{pair}"), None));
+    }
+    if let Some(rest) = cursor.strip_prefix("seed:") {
+        let (body, mode) = match rest.rsplit_once(':') {
+            Some((b, "r")) => (b, Some(false)),
+            Some((b, "s")) => (b, Some(true)),
+            _ => (rest, None),
+        };
+        let (s, off_s) = body.rsplit_once(':').ok_or("Invalid radio cursor.")?;
+        let tid = VkTrackId::parse_vk_pair(s).ok_or("Invalid radio cursor.")?;
+        let off = off_s.parse::<u32>().map_err(|_| "Invalid radio cursor.")?;
+        let pair = format!("{}_{}", tid.owner_id, tid.id);
+        return Ok((Some(pair.clone()), off, RADIO_FETCH_COUNT, RADIO_FETCH_COUNT as usize, format!("seed:{pair}"), mode));
+    }
+    Err("Invalid radio cursor.".into())
+}
+
+fn start_radio(params: &Value, auto_mode: bool, cookie_keys: Value) -> Reply {
+    let caps = Caps::from_params(params);
+    let cursor = params["cursor"].as_str().ok_or("Missing radio cursor.")?;
+    let (seed, offset, fetch_count, emit_limit, next_base, mode) = parse_radio_cursor(cursor)?;
     let mut vk_params = vec![("offset".into(), offset.to_string()), ("count".into(), fetch_count.to_string())];
     if let Some(s) = seed {
         vk_params.push(("target_audio".into(), s));
     }
     let st = json!({
+        "is_start": cursor.starts_with("start:"),
+        "is_recom_start": cursor == "start:recom",
         "offset": offset, "fetch_count": fetch_count, "emit_limit": emit_limit, "next_base": next_base,
-        "caps": caps_json(caps), "sequential": sequential
+        "cursor_mode": mode, "caps": caps_json(caps), "playback_auto": auto_mode, "cookie_keys": cookie_keys
     });
     call_vk_with_retry(api_spec("audio.getRecommendations", vk_params), "radio_done", st, caps.lang)
+}
+
+fn finish_radio_reply(
+    state: &Value,
+    rows: &[Value],
+    caps: Caps,
+    lang: Lang,
+    next_base: &str,
+    cursor_mode: Option<bool>,
+) -> Reply {
+    let allow = HostAllowlist::global();
+    let auto_mode = playback_auto(state);
+    let is_start = state["is_start"] == true;
+    let sequential = cursor_mode.unwrap_or(!auto_mode);
+    let emit_limit = state["emit_limit"].as_u64().unwrap_or(RADIO_FETCH_COUNT as u64) as usize;
+    let offset = state["offset"].as_u64().unwrap_or(0) as u32;
+    let fetch_count = state["fetch_count"].as_u64().unwrap_or(RADIO_FETCH_COUNT as u64) as u32;
+
+    let (items, consumed) = collect_radio_items(rows, caps, allow, sequential, emit_limit, auto_mode);
+    if is_start && items.is_empty() {
+        return Err(lang
+            .text(
+                "ВК не вернул доступных треков для запуска рекомендаций.",
+                "VK returned no playable tracks to start recommendations.",
+            )
+            .into());
+    }
+    // On `start:*` in auto mode, probe track #1 so radio items match `resolve` with zero mismatch.
+    if is_start
+        && auto_mode
+        && let Some(first_raw) = rows.iter().find(|r| {
+            let tid = mapping::track_id_from_value(r);
+            let want = items[0]["id"].as_str().and_then(VkTrackId::parse_item_id);
+            tid.is_some() && tid == want
+        })
+        && let Some((url, _)) = resolve_audio_url(first_raw)
+        && url_host(&url).is_some_and(|h| allow.allows_network(h))
+    {
+        let next = json!({
+            "op": "radio_probed",
+            "item_id": items[0]["id"],
+            "meta": items[0]["stream"],
+            "consumed": consumed,
+            "rows_len": rows.len(),
+            "offset": offset,
+            "fetch_count": fetch_count,
+            "next_base": next_base,
+            "stream_details": caps.stream_details,
+            "lang": lang_code(lang)
+        });
+        return Ok(probe_audio_call(&url, next));
+    }
+    let next_offset = offset.saturating_add(consumed);
+    let has_more = !items.is_empty()
+        && consumed > 0
+        && ((consumed as usize) < rows.len() || rows.len() >= fetch_count as usize)
+        && next_offset < 1000;
+    let suffix = if auto_mode {
+        if sequential { ":s" } else { ":r" }
+    } else {
+        ""
+    };
+    let mut reply = json!({"items": items, "next_cursor": has_more.then(|| format!("{next_base}:{next_offset}{suffix}"))});
+    if !caps.stream_details {
+        strip_stream_details(&mut reply);
+    }
+    Ok(reply)
 }
 
 fn resume_radio(state: &Value, v: &Value, lang: Lang) -> Reply {
@@ -1528,31 +1955,100 @@ fn resume_radio(state: &Value, v: &Value, lang: Lang) -> Reply {
         Err(e) => return maybe_refresh(e, state, lang),
     };
     let caps = Caps::from_params(&state["caps"]);
-    let allow = HostAllowlist::global();
-    let sequential = state["sequential"].as_bool().unwrap_or(true);
-    let offset = state["offset"].as_u64().unwrap_or(0) as u32;
-    let fetch_count = state["fetch_count"].as_u64().unwrap_or(20) as u32;
-    let emit_limit = state["emit_limit"].as_u64().unwrap_or(20) as usize;
-    let next_base = state["next_base"].as_str().unwrap_or("recom");
-    let rows = resp["items"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let mut items = Vec::new();
-    let mut consumed = 0u32;
-    for raw in rows {
-        consumed += 1;
-        if let Some(tid) = mapping::track_id_from_value(raw)
-            && raw["content_restricted"].as_u64().is_none_or(|c| c == 0)
-            && let Some(meta) = stream_metadata(raw, caps, allow, None, sequential)
-        {
-            items.push(json!({"id": tid.to_item_id(), "stream": meta}));
-            if items.len() >= emit_limit {
-                break;
+    let rows = vk_rows(&resp);
+    if rows.is_empty() && state["is_recom_start"] == true {
+        // Fallback 1: retry with cached `user_id` if available, else seed from user's own tracks.
+        return Ok(json!({
+            "$call": {
+                "method": "storage.get",
+                "on_error": true,
+                "params": {"area": "cache", "key": UID_CACHE_KEY},
+                "state": {
+                    "op": "radio_fallback_nouid",
+                    "orig": state,
+                    "lang": lang_code(lang)
+                }
             }
-        }
+        }));
     }
+    let next_base = state["next_base"].as_str().unwrap_or("recom");
+    finish_radio_reply(state, rows, caps, lang, next_base, state["cursor_mode"].as_bool())
+}
+
+fn resume_radio_nouid(state: &Value, v: &Value, lang: Lang) -> Reply {
+    let orig = state["orig"].clone();
+    let Some(uid) = (if v["error"].is_null() { v["result"]["value"].as_i64() } else { None }) else {
+        let caps = Caps::from_params(&orig["caps"]);
+        return finish_radio_reply(&orig, &[], caps, lang, "recom", None);
+    };
+    let spec = api_spec(
+        "audio.get",
+        vec![("owner_id".into(), uid.to_string()), ("offset".into(), "0".into()), ("count".into(), "5".into())],
+    );
+    call_vk_with_retry(spec, "radio_fallback_mine", json!({"orig": orig, "cookie_keys": orig["cookie_keys"]}), lang)
+}
+
+fn resume_radio_mine(state: &Value, v: &Value, lang: Lang) -> Reply {
+    let orig = state["orig"].clone();
+    let caps = Caps::from_params(&orig["caps"]);
+    let Ok(resp) = unwrap_http_reply(v) else {
+        return finish_radio_reply(&orig, &[], caps, lang, "recom", None);
+    };
+    let Some(seed_tid) = vk_rows(&resp).iter().find_map(mapping::track_id_from_value) else {
+        return finish_radio_reply(&orig, &[], caps, lang, "recom", None);
+    };
+    let seed_pair = format!("{}_{}", seed_tid.owner_id, seed_tid.id);
+    let spec = api_spec(
+        "audio.getRecommendations",
+        vec![
+            ("target_audio".into(), seed_pair.clone()),
+            ("offset".into(), "0".into()),
+            ("count".into(), RADIO_FETCH_COUNT.to_string()),
+        ],
+    );
+    let next = json!({"orig": orig, "seed_pair": seed_pair, "cookie_keys": orig["cookie_keys"]});
+    call_vk_with_retry(spec, "radio_fallback_seed", next, lang)
+}
+
+fn resume_radio_seed(state: &Value, v: &Value, lang: Lang) -> Reply {
+    let orig = &state["orig"];
+    let caps = Caps::from_params(&orig["caps"]);
+    let rows_val = unwrap_http_reply(v).unwrap_or(Value::Null);
+    let rows = vk_rows(&rows_val);
+    let seed_pair = state["seed_pair"].as_str().unwrap_or_default();
+    let next_base = format!("seed:{seed_pair}");
+    finish_radio_reply(orig, rows, caps, lang, &next_base, None)
+}
+
+fn resume_radio_probed(state: &Value, v: &Value, lang: Lang) -> Reply {
+    if let Some(err) = v.get("error").filter(|e| e.is_object()) {
+        return Err(VkError::from_host_error(err).message(lang));
+    }
+    let seekable = v["result"]["seekable"].as_bool().unwrap_or(false);
+    let sequential = !seekable;
+    let raw_id = state["item_id"].as_str().unwrap_or_default();
+    let base_id = VkTrackId::parse_item_id(raw_id)
+        .map(|t| t.to_radio_item_id(sequential))
+        .unwrap_or_else(|| raw_id.to_owned());
+    let mut meta = state["meta"].clone();
+    if sequential {
+        meta["sequential"] = json!(true);
+    } else if let Some(m) = meta.as_object_mut() {
+        m.remove("sequential");
+    }
+    let offset = state["offset"].as_u64().unwrap_or(0) as u32;
+    let consumed = state["consumed"].as_u64().unwrap_or(0) as u32;
+    let rows_len = state["rows_len"].as_u64().unwrap_or(0) as usize;
+    let fetch_count = state["fetch_count"].as_u64().unwrap_or(RADIO_FETCH_COUNT as u64) as usize;
+    let next_base = state["next_base"].as_str().unwrap_or("recom");
     let next_offset = offset.saturating_add(consumed);
-    let has_more = !items.is_empty() && consumed > 0 && rows.len() >= fetch_count as usize && next_offset < 1000;
-    let mut reply = json!({"items": items, "next_cursor": has_more.then(|| format!("{next_base}:{next_offset}"))});
-    if !caps.stream_details {
+    let has_more = consumed > 0 && ((consumed as usize) < rows_len || rows_len >= fetch_count) && next_offset < 1000;
+    let suffix = if sequential { ":s" } else { ":r" };
+    let mut reply = json!({
+        "items": [{"id": base_id, "stream": meta}],
+        "next_cursor": has_more.then(|| format!("{next_base}:{next_offset}{suffix}"))
+    });
+    if state["stream_details"] != true {
         strip_stream_details(&mut reply);
     }
     Ok(reply)
