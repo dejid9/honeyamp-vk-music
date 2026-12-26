@@ -1667,18 +1667,18 @@ fn resume_metadata(state: &Value, v: &Value, lang: Lang) -> Reply {
     let caps = Caps::from_params(&state["caps"]);
     let allow = HostAllowlist::global();
     let sequential = playback_sequential(state);
-    let rows = resp.as_array().map(Vec::as_slice).unwrap_or_default();
+    let rows = vk_rows(&resp);
     let liked = caps.known_liked.then_some(true);
     let ids = state["ids"].as_array().map(Vec::as_slice).unwrap_or_default();
     let mut out = Vec::with_capacity(ids.len());
     for id_val in ids {
-        let Some(tid) = id_val.as_str().and_then(VkTrackId::parse_item_id) else {
+        let Some((tid, mode)) = id_val.as_str().and_then(VkTrackId::parse_item_id_with_mode) else {
             out.push(Value::Null);
             continue;
         };
         let found = rows.iter().find(|r| r["owner_id"].as_i64() == Some(tid.owner_id) && r["id"].as_u64() == Some(tid.id));
         if let Some(raw) = found
-            && let Some(meta) = stream_metadata(raw, caps, allow, liked, sequential)
+            && let Some(meta) = stream_metadata(raw, caps, allow, liked, mode.unwrap_or(sequential))
         {
             let mut row = json!({"stream": meta});
             if !caps.stream_details {
@@ -1698,8 +1698,7 @@ fn start_resolve(params: &Value, sequential: bool, cookie_keys: Value) -> Reply 
     let (tid, forced_seq) = VkTrackId::parse_item_id_with_mode(id_str).ok_or("Invalid VK track ID.")?;
     let st = json!({
         "caps": caps_json(caps),
-        "sequential": sequential,
-        "forced_seq": forced_seq,
+        "sequential": forced_seq.unwrap_or(sequential),
         "cookie_keys": cookie_keys
     });
     call_vk_with_retry(api_spec("audio.getById", vec![("audios".into(), tid.to_vk_param())]), "resolve_done", st, caps.lang)

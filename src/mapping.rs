@@ -17,15 +17,12 @@ fn parse_range_u8(s: &str, min: u8, max: u8) -> bool {
 
 fn strip_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
     let len = s.len().checked_sub(suffix.len())?;
-    let (head, tail) = s.split_at(len);
+    let (head, tail) = s.split_at_checked(len)?;
     tail.eq_ignore_ascii_case(suffix).then_some(head)
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() < prefix.len() {
-        return None;
-    }
-    let (head, tail) = s.split_at(prefix.len());
+    let (head, tail) = s.split_at_checked(prefix.len())?;
     head.eq_ignore_ascii_case(prefix).then_some(tail)
 }
 
@@ -323,40 +320,37 @@ pub fn clean(s: &str) -> String {
 
 pub fn url_host(url: &str) -> Option<&str> {
     let rest = url.strip_prefix("https://")?;
-    let host = rest.split('/').next()?;
-    let host = host.split(':').next()?;
-    (!host.is_empty()).then_some(host)
+    let (host, path) = rest.split_once('/')?;
+    (!host.is_empty() && !path.is_empty() && !host.contains([':', '@'])).then_some(host)
 }
 
 pub fn valid_https_url(url: &str) -> bool {
     url.starts_with("https://")
         && url.len() <= 8192
-        && !url.contains(['#', '\\'])
-        && !url.contains(char::is_whitespace)
-        && !url.contains(char::is_control)
+        && url
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'#' | b'\\'))
         && url_host(url).is_some()
 }
 
-fn contains_ci(haystack: &str, needle: &[u8]) -> bool {
-    haystack.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
-}
-
 pub fn is_placeholder_artwork(url: &str) -> bool {
-    const NEEDLES: &[&[u8]] = &[
-        b"audio_placeholder",
-        b"music_placeholder",
-        b"playlist_placeholder",
-        b"audio_thumb_default",
-        b"no_cover",
-        b"/images/audio",
-        b"camera_",
-        b"deactivated_",
+    const NEEDLES: &[&str] = &[
+        "audio_placeholder",
+        "music_placeholder",
+        "playlist_placeholder",
+        "audio_thumb_default",
+        "no_cover",
+        "/images/audio",
+        "camera_",
+        "deactivated_",
         // Confirmed VK colored musical-note fallback cover tokens (375x375 .jpg without /images/).
-        b"Iem7osvEcSmIDHbcpiXy_KsgEDwBQqy_coOjkw",
-        b"5_xwM6gODEUtrNUGlkGF4RlmHu8O6xLQzlXFbw",
-        b"HehctiE1-frKpws7s78wznrtkXgv1gTioSSmAQ",
+        "iem7osvecsmidhbcpixy_ksgedwbqqy_coojkw",
+        "5_xwm6godeutrnuglkgf4rlmhu8o6xlqzlxfbw",
+        "hehctie1-frkpws7s78wznrtkxgv1gtiossmaq",
     ];
-    NEEDLES.iter().any(|needle| contains_ci(url, needle))
+    // Fold each URL once instead of comparing every window for each marker in Wasm.
+    let lower = url.to_ascii_lowercase();
+    NEEDLES.iter().any(|needle| lower.contains(needle))
 }
 
 fn is_placeholder_photo_object(obj: &Value) -> bool {
@@ -388,6 +382,10 @@ fn pick_photo_object(obj: &Value, allow: &HostAllowlist) -> Option<String> {
 }
 
 pub fn extract_artwork(v: &Value, allow: &HostAllowlist) -> Option<String> {
+    artwork_on(v, allow).or_else(|| artwork_on(&v["album"], allow))
+}
+
+fn artwork_on(v: &Value, allow: &HostAllowlist) -> Option<String> {
     for field in ["thumb", "photo"] {
         let node = &v[field];
         if node.is_object()
@@ -413,11 +411,6 @@ pub fn extract_artwork(v: &Value, allow: &HostAllowlist) -> Option<String> {
             }
         }
     }
-    if v["album"]["thumb"].is_object()
-        && let Some(url) = pick_photo_object(&v["album"]["thumb"], allow)
-    {
-        return Some(url);
-    }
     if let Some(thumbs) = v["thumbs"].as_array()
         && let Some(url) = thumbs.iter().find_map(|entry| pick_photo_object(entry, allow))
     {
@@ -430,23 +423,34 @@ pub fn extract_artwork(v: &Value, allow: &HostAllowlist) -> Option<String> {
 /// Always stays deterministic on `"mp3"` so `metadata` and `resolve` never trigger
 /// honeyamp's `"stream format changed"` check.
 pub fn resolve_audio_url(track: &Value) -> Option<(String, &'static str)> {
-    if let Some(raw) = track["url"].as_str().filter(|s| !s.is_empty())
-        && let Some(normalized) = normalize_audio_url(raw)
-        && normalized.1 == "mp3"
+    let allowed =
+        |url: &str| url_host(url).is_some_and(|host| HostAllowlist::global().allows_network(host));
+    let raw = track["url"].as_str().unwrap_or_default();
+    let primary = normalize_audio_url(raw).filter(|(_, ext)| *ext == "mp3");
+    if let Some((url, _)) = &primary
+        && url == raw
+        && allowed(url)
     {
-        return Some(normalized);
+        return primary;
     }
+    // A direct MP3 on a permitted host takes priority over a derived link.
+    // Keep an unlisted candidate for the existing missing-permission diagnostic.
+    let mut fallback = primary;
     if let Some(streams) = track["audio_streams"].as_array() {
         for stream in streams {
             if stream["type"].as_str() == Some("mp3")
                 && let Some(url) = stream["url"].as_str().filter(|u| valid_https_url(u))
+                && !url.contains("audio_api_unavailable")
                 && extension_from_url(url) == Some("mp3")
             {
-                return Some((url.to_owned(), "mp3"));
+                if allowed(url) {
+                    return Some((url.to_owned(), "mp3"));
+                }
+                fallback.get_or_insert_with(|| (url.to_owned(), "mp3"));
             }
         }
     }
-    None
+    fallback
 }
 
 pub fn extension_from_url(url: &str) -> Option<&'static str> {
@@ -607,9 +611,7 @@ pub fn is_playable_track(track: &Value) -> bool {
     if restricted {
         return false;
     }
-    track["url"].as_str().is_some_and(|u| normalize_audio_url(u).is_some())
-        || resolve_audio_url(track).is_some()
-        || track["is_licensed"].as_bool() == Some(true)
+    track["is_licensed"].as_bool() == Some(true) || resolve_audio_url(track).is_some()
 }
 
 /// Stable 64-bit FNV-1a fingerprint of `(artist, title, duration_s)` to match tracks
@@ -705,7 +707,10 @@ pub fn track_item_inner(
     if let Some(aid) = first_artist_id(track) {
         item["artist_id"] = json!(aid);
     }
-    if let Some(alb) = album_override {
+    // Opening a playlist must not turn it into the track's release. The host
+    // uses this ID to match artwork when it restores the queue by track ID.
+    let release = album_override.filter(|album| album.is_album);
+    if let Some(alb) = release {
         item["album_id"] = json!(alb.id);
     } else if let Some(alb_id) = album_id_from_track(track) {
         item["album_id"] = json!(alb_id);
@@ -727,16 +732,13 @@ pub fn track_item_inner(
         && can_play
         && let Some(mut meta) = stream_metadata(track, caps, allow, liked, sequential)
     {
-        if let Some(alb) = album_override {
+        if caps.stream_details && item["artwork"].is_string() {
+            meta["artwork"] = item["artwork"].clone();
+        }
+        if let Some(alb) = release {
             meta["album_id"] = json!(alb.id);
             if !alb.title.is_empty() {
                 meta["album"] = json!(alb.title);
-            }
-            if caps.stream_details
-                && let Some(url) = alb.artwork
-                && (alb.is_album || meta.get("artwork").is_none())
-            {
-                meta["artwork"] = json!(url);
             }
             if caps.release_metadata {
                 if let Some(y) = alb.year.filter(|n| (1..=9999).contains(n)) {
