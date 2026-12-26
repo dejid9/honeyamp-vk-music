@@ -23,6 +23,7 @@ const MY_TRACKS_FETCH_SIZE: u32 = 80;
 const MY_TRACKS_MAX_PAGES: u32 = 3;
 const MAX_PLAYLIST_ITEMS: u32 = 100;
 const RADIO_FETCH_COUNT: u32 = 25;
+const RADIO_MAX_EMIT: usize = 20;
 const UID_CACHE_KEY: &str = "vk_uid";
 const MY_TRACKS_CACHE_KEY: &str = "my_tracks";
 
@@ -1830,9 +1831,25 @@ pub(crate) fn collect_radio_items(
     (items, consumed)
 }
 
-fn parse_radio_cursor(cursor: &str) -> Result<(Option<String>, u32, u32, usize, String, Option<bool>), String> {
+struct RadioCursor {
+    seed: Option<String>,
+    offset: u32,
+    fetch_count: u32,
+    emit_limit: usize,
+    next_base: String,
+    mode: Option<bool>,
+}
+
+fn parse_radio_cursor(cursor: &str) -> Result<RadioCursor, String> {
     if cursor == "start:recom" {
-        return Ok((None, 0, RADIO_FETCH_COUNT, 1, "recom".into(), None));
+        return Ok(RadioCursor {
+            seed: None,
+            offset: 0,
+            fetch_count: RADIO_FETCH_COUNT,
+            emit_limit: 1,
+            next_base: "recom".into(),
+            mode: None,
+        });
     }
     if let Some(rest) = cursor.strip_prefix("recom:") {
         let (off_s, mode) = match rest.rsplit_once(':') {
@@ -1840,15 +1857,29 @@ fn parse_radio_cursor(cursor: &str) -> Result<(Option<String>, u32, u32, usize, 
             Some((o, "s")) => (o, Some(true)),
             _ => (rest, None),
         };
-        let off = off_s.parse::<u32>().map_err(|_| "Invalid radio cursor.")?;
-        return Ok((None, off, RADIO_FETCH_COUNT, RADIO_FETCH_COUNT as usize, "recom".into(), mode));
+        let offset = off_s.parse::<u32>().map_err(|_| "Invalid radio cursor.")?;
+        return Ok(RadioCursor {
+            seed: None,
+            offset,
+            fetch_count: RADIO_FETCH_COUNT,
+            emit_limit: RADIO_MAX_EMIT,
+            next_base: "recom".into(),
+            mode,
+        });
     }
     if let Some(s) = cursor.strip_prefix("start:track:") {
         let (tid, _) = VkTrackId::parse_item_id_with_mode(&format!("track:{s}"))
             .or_else(|| VkTrackId::parse_vk_pair(s).map(|t| (t, None)))
             .ok_or("Invalid radio seed.")?;
         let pair = format!("{}_{}", tid.owner_id, tid.id);
-        return Ok((Some(pair.clone()), 0, RADIO_FETCH_COUNT, 1, format!("seed:{pair}"), None));
+        return Ok(RadioCursor {
+            seed: Some(pair.clone()),
+            offset: 0,
+            fetch_count: RADIO_FETCH_COUNT,
+            emit_limit: 1,
+            next_base: format!("seed:{pair}"),
+            mode: None,
+        });
     }
     if let Some(rest) = cursor.strip_prefix("seed:") {
         let (body, mode) = match rest.rsplit_once(':') {
@@ -1858,9 +1889,16 @@ fn parse_radio_cursor(cursor: &str) -> Result<(Option<String>, u32, u32, usize, 
         };
         let (s, off_s) = body.rsplit_once(':').ok_or("Invalid radio cursor.")?;
         let tid = VkTrackId::parse_vk_pair(s).ok_or("Invalid radio cursor.")?;
-        let off = off_s.parse::<u32>().map_err(|_| "Invalid radio cursor.")?;
+        let offset = off_s.parse::<u32>().map_err(|_| "Invalid radio cursor.")?;
         let pair = format!("{}_{}", tid.owner_id, tid.id);
-        return Ok((Some(pair.clone()), off, RADIO_FETCH_COUNT, RADIO_FETCH_COUNT as usize, format!("seed:{pair}"), mode));
+        return Ok(RadioCursor {
+            seed: Some(pair.clone()),
+            offset,
+            fetch_count: RADIO_FETCH_COUNT,
+            emit_limit: RADIO_MAX_EMIT,
+            next_base: format!("seed:{pair}"),
+            mode,
+        });
     }
     Err("Invalid radio cursor.".into())
 }
@@ -1868,7 +1906,7 @@ fn parse_radio_cursor(cursor: &str) -> Result<(Option<String>, u32, u32, usize, 
 fn start_radio(params: &Value, auto_mode: bool, cookie_keys: Value) -> Reply {
     let caps = Caps::from_params(params);
     let cursor = params["cursor"].as_str().ok_or("Missing radio cursor.")?;
-    let (seed, offset, fetch_count, emit_limit, next_base, mode) = parse_radio_cursor(cursor)?;
+    let RadioCursor { seed, offset, fetch_count, emit_limit, next_base, mode } = parse_radio_cursor(cursor)?;
     let mut vk_params = vec![("offset".into(), offset.to_string()), ("count".into(), fetch_count.to_string())];
     if let Some(s) = seed {
         vk_params.push(("target_audio".into(), s));
@@ -1894,7 +1932,10 @@ fn finish_radio_reply(
     let auto_mode = playback_auto(state);
     let is_start = state["is_start"] == true;
     let sequential = cursor_mode.unwrap_or(!auto_mode);
-    let emit_limit = state["emit_limit"].as_u64().unwrap_or(RADIO_FETCH_COUNT as u64) as usize;
+    let emit_limit = state["emit_limit"]
+        .as_u64()
+        .unwrap_or(RADIO_MAX_EMIT as u64)
+        .min(RADIO_MAX_EMIT as u64) as usize;
     let offset = state["offset"].as_u64().unwrap_or(0) as u32;
     let fetch_count = state["fetch_count"].as_u64().unwrap_or(RADIO_FETCH_COUNT as u64) as u32;
 

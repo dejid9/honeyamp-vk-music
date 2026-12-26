@@ -585,6 +585,7 @@ pub struct AlbumOverride<'a> {
     pub is_album: bool,
 }
 
+#[cfg(test)]
 pub fn track_item(
     track: &Value,
     caps: Caps,

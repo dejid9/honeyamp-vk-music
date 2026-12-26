@@ -175,6 +175,13 @@ fn radio_skips_restricted_prefers_playable_and_tags_mode() {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["id"], "track:1:3.r");
     assert_eq!(consumed, 3);
+    // honeyamp radio_reply rejects pages with more than 20 items.
+    let many: Vec<Value> = (1..=25)
+        .map(|i| json!({"owner_id": 1, "id": i, "title": format!("T{i}"), "duration": 120, "is_licensed": true}))
+        .collect();
+    let (capped, capped_consumed) = collect_radio_items(&many, caps, allow, false, RADIO_MAX_EMIT, true);
+    assert_eq!(capped.len(), 20);
+    assert_eq!(capped_consumed, 20);
     assert_eq!(
         VkTrackId::parse_item_id_with_mode("track:1:3.r"),
         Some((VkTrackId { owner_id: 1, id: 3, access_key: None }, Some(false)))
