@@ -282,12 +282,6 @@ pub fn valid_https_url(url: &str) -> bool {
         && url_host(url).is_some()
 }
 
-#[cfg(test)]
-pub fn redact_url(url: &str) -> String {
-    let base = url.split(['?', '#']).next().unwrap_or(url);
-    clean(base)
-}
-
 fn allowed_artwork_url(raw: &str, allow: &HostAllowlist) -> Option<String> {
     if !valid_https_url(raw) {
         return None;
