@@ -11,7 +11,7 @@ fn manifest_validates_against_honeyamp_050() {
     let raw = include_bytes!("../plugin.json");
     let manifest = Manifest::parse(raw).expect("plugin.json must validate against honeyamp fa63e63");
     assert_eq!(manifest.id, "dejid9.vk-music");
-    assert_eq!(manifest.version.to_string(), "0.3.4");
+    assert_eq!(manifest.version.to_string(), "0.3.5");
     assert_eq!(manifest.runtime, honeyamp_plugins::manifest::Runtime::Wasm);
     assert!(manifest.account.is_none());
     assert_eq!(manifest.provides["honeyamp.playback"].to_string(), "1.2.0");
@@ -166,26 +166,66 @@ fn matches_cloned_my_music_tracks_via_fingerprint_and_supports_grid_layout() {
 #[test]
 fn artwork_prefers_real_track_cover_in_playlist_and_rejects_placeholders() {
     let allow = HostAllowlist::global();
-    let caps = Caps::from_params(&json!({"locale": "ru"}));
+    let caps = Caps::from_params(&json!({"locale": "ru", "stream_details": true, "queue_metadata": true}));
     assert!(is_placeholder_artwork("https://sun9-51.vkuserphoto.ru/images/audio_placeholder.png"));
+    assert!(is_placeholder_artwork("https://sun1-56.vkuserphoto.ru/impg/HehctiE1-frKpws7s78wznrtkXgv1gTioSSmAQ/aEqrkJepsII.jpg"));
     assert_eq!(
         extract_artwork(&json!({"thumbs": [{"photo_300": "https://sun9-51.vkuserphoto.ru/images/audio_placeholder.png"}, {"photo_300": "https://sun9-51.vkuserphoto.ru/real.jpg"}]}), allow).as_deref(),
         Some("https://sun9-51.vkuserphoto.ru/real.jpg")
     );
-    let track = json!({
-        "owner_id": -200, "id": 5, "title": "Own", "artist": "Art", "duration": 100, "is_licensed": true,
-        "thumb": {"photo_300": "https://sun1-88.vkuserphoto.ru/track.jpg"}
+    // Any 375x375 thumb carrying `main_color` is VK's colored musical-note placeholder and must fall back to the playlist cover.
+    let note_track = json!({
+        "owner_id": -173135991, "id": 456240538, "title": "BONNIE", "artist": "Vylet", "duration": 262, "is_licensed": true,
+        "thumb": {
+            "width": 375,
+            "height": 375,
+            "main_color": "#918BFF",
+            "photo_300": "https://sun1-56.vkuserphoto.ru/impg/other_color_token/abc.jpg"
+        }
     });
+    assert_eq!(extract_artwork(&note_track, allow), None);
     let pl_ov = AlbumOverride {
-        id: "playlist:1:2",
-        title: "Mix",
-        artwork: Some("https://sun9-51.vkuserphoto.ru/pl.jpg"),
+        id: "playlist:-173135991:66:key",
+        title: "CUTIEMARKS",
+        artwork: Some("https://sun1-56.vkuserphoto.ru/impg/6ES1xbg6ro1m7NV2LcXxcro7CXMuMVpP7Of5Cg/REZHcv9HCSI.jpg"),
         year: None,
         artist: None,
         is_album: false,
     };
+    let note_item = track_item(&note_track, caps, allow, None, Some(3), Some(pl_ov), true).unwrap();
+    assert_eq!(note_item["artwork"], pl_ov.artwork.unwrap());
+    assert_eq!(note_item["queue_metadata"]["artwork"], pl_ov.artwork.unwrap());
+
+    // Real 300x300 playlist covers (even with `main_color`) must be kept.
+    let real_pl = json!({
+        "photo": {
+            "width": 300,
+            "height": 300,
+            "main_color": "#AA2244",
+            "photo_300": "https://sun1-56.vkuserphoto.ru/impg/6ES1xbg6ro1m7NV2LcXxcro7CXMuMVpP7Of5Cg/REZHcv9HCSI.jpg"
+        }
+    });
+    assert_eq!(extract_artwork(&real_pl, allow).as_deref(), pl_ov.artwork);
+
+    // Real track covers inside a playlist still take precedence over the playlist cover.
+    let track = json!({
+        "owner_id": -200, "id": 5, "title": "Own", "artist": "Art", "duration": 100, "is_licensed": true,
+        "thumb": {"width": 600, "height": 600, "photo_300": "https://sun1-88.vkuserphoto.ru/track.jpg"}
+    });
     let item = track_item(&track, caps, allow, None, None, Some(pl_ov), true).unwrap();
     assert_eq!(item["artwork"], "https://sun1-88.vkuserphoto.ru/track.jpg");
+
+    // Page > 0 of a playlist must still fetch playlist metadata so rows 41+ inherit the cover.
+    let p2_state = json!({
+        "op": "pl_tracks", "page": 1, "owner_id": -173135991, "playlist_id": 66, "access_key": "key",
+        "pl_id": "playlist:-173135991:66:key", "is_album": false, "caps": {"locale": "ru"}, "cookie_keys": ["remixsid"]
+    });
+    let p2_reply = handle(Request {
+        method: "resume".into(),
+        params: json!({"state": p2_state, "result": {"status": 200, "text": json!({"response": {"count": 50, "items": [note_track]}}).to_string()}}),
+    })
+    .unwrap();
+    assert_eq!(p2_reply["$call"]["state"]["op"], "pl_meta");
 }
 
 #[test]

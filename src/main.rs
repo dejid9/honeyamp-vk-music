@@ -1162,20 +1162,16 @@ fn resume_pl_tracks(state: &Value, v: &Value, lang: Lang) -> Reply {
         Ok(r) => r,
         Err(e) => return maybe_refresh(e, state, lang),
     };
-    let page = state["page"].as_u64().unwrap_or(0) as u32;
-    if page == 0 {
-        let mut params = vec![
-            ("owner_id".into(), state["owner_id"].as_i64().unwrap_or(0).to_string()),
-            ("playlist_id".into(), state["playlist_id"].as_u64().unwrap_or(0).to_string()),
-        ];
-        if let Some(k) = state["access_key"].as_str() {
-            params.push(("access_key".into(), k.to_owned()));
-        }
-        let mut next = state.clone();
-        next["tracks_resp"] = resp;
-        return call_vk_with_retry(api_spec("audio.getPlaylistById", params), "pl_meta", next, lang);
+    let mut params = vec![
+        ("owner_id".into(), state["owner_id"].as_i64().unwrap_or(0).to_string()),
+        ("playlist_id".into(), state["playlist_id"].as_u64().unwrap_or(0).to_string()),
+    ];
+    if let Some(k) = state["access_key"].as_str() {
+        params.push(("access_key".into(), k.to_owned()));
     }
-    Ok(format_playlist_reply(state, &resp, None))
+    let mut next = state.clone();
+    next["tracks_resp"] = resp;
+    call_vk_with_retry(api_spec("audio.getPlaylistById", params), "pl_meta", next, lang)
 }
 
 fn resume_pl_meta(state: &Value, v: &Value, _lang: Lang) -> Reply {

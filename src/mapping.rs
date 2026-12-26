@@ -351,8 +351,20 @@ pub fn is_placeholder_artwork(url: &str) -> bool {
         b"/images/audio",
         b"camera_",
         b"deactivated_",
+        // Confirmed VK colored musical-note fallback cover tokens (375x375 .jpg without /images/).
+        b"Iem7osvEcSmIDHbcpiXy_KsgEDwBQqy_coOjkw",
+        b"5_xwM6gODEUtrNUGlkGF4RlmHu8O6xLQzlXFbw",
+        b"HehctiE1-frKpws7s78wznrtkXgv1gTioSSmAQ",
     ];
     NEEDLES.iter().any(|needle| contains_ci(url, needle))
+}
+
+fn is_placeholder_photo_object(obj: &Value) -> bool {
+    // VK serves generated colored musical-note fallback covers as 375x375 JPEGs with `main_color`,
+    // whereas real playlist/album covers are typically 300x300, 600x600, 1200x1200, etc.
+    obj["width"].as_u64() == Some(375)
+        && obj["height"].as_u64() == Some(375)
+        && obj.get("main_color").is_some()
 }
 
 fn allowed_artwork_url(raw: &str, allow: &HostAllowlist) -> Option<String> {
@@ -364,6 +376,9 @@ fn allowed_artwork_url(raw: &str, allow: &HostAllowlist) -> Option<String> {
 }
 
 fn pick_photo_object(obj: &Value, allow: &HostAllowlist) -> Option<String> {
+    if is_placeholder_photo_object(obj) {
+        return None;
+    }
     for key in ["photo_300", "photo_270", "photo_600", "photo_1200", "photo_135", "photo_68"] {
         if let Some(url) = obj[key].as_str().and_then(|u| allowed_artwork_url(u, allow)) {
             return Some(url);
@@ -384,6 +399,7 @@ pub fn extract_artwork(v: &Value, allow: &HostAllowlist) -> Option<String> {
             // Artist photos are often an array of `{url, width, height}`. Pick closest >= 300px.
             let mut candidates: Vec<(u64, &str)> = arr
                 .iter()
+                .filter(|entry| !is_placeholder_photo_object(entry))
                 .filter_map(|entry| {
                     let url = entry["url"].as_str()?;
                     let w = entry["width"].as_u64().unwrap_or(0);
