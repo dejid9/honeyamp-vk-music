@@ -5,7 +5,7 @@
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const DEFAULT_WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+pub const DEFAULT_WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0";
 
 #[cfg(windows)]
 const TARGET_NAME: &str = "honeyamp-vk-music/session";
@@ -13,11 +13,17 @@ const TARGET_NAME: &str = "honeyamp-vk-music/session";
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum Auth {
-    /// Browser cookies from vk.ru (`remixsid` + optional `p`).
+    /// Browser cookies from vk.ru / login.vk.ru (`remixsid` + optional `p`, `l`, `remixnsid`, `remixsuid`).
     WebCookies {
         remixsid: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         p: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        l: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remixnsid: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remixsuid: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         user_agent: Option<String>,
     },
@@ -60,13 +66,36 @@ impl Session {
     }
 
     pub fn cookie_header(&self) -> Option<String> {
-        let Auth::WebCookies { remixsid, p, .. } = &self.auth else { return None };
-        let mut header = format!("remixsid={remixsid}");
-        if let Some(p) = p.as_deref().filter(|s| !s.is_empty()) {
-            header.push_str("; p=");
-            header.push_str(p);
+        let Auth::WebCookies { remixsid, p, l, remixnsid, remixsuid, .. } = &self.auth else { return None };
+        let mut parts = vec![format!("remixsid={remixsid}")];
+        for (name, val) in [("p", p), ("l", l), ("remixnsid", remixnsid), ("remixsuid", remixsuid)] {
+            if let Some(v) = val.as_deref().filter(|s| !s.is_empty()) {
+                parts.push(format!("{name}={v}"));
+            }
         }
-        Some(header)
+        Some(parts.join("; "))
+    }
+
+    /// Names of present cookies only (safe for diagnostics; never contains values).
+    pub fn cookie_names(&self) -> Vec<&'static str> {
+        let Auth::WebCookies { remixsid, p, l, remixnsid, remixsuid, .. } = &self.auth else { return Vec::new() };
+        let mut names = Vec::new();
+        if !remixsid.is_empty() {
+            names.push("remixsid");
+        }
+        if p.as_deref().is_some_and(|s| !s.is_empty()) {
+            names.push("p");
+        }
+        if l.as_deref().is_some_and(|s| !s.is_empty()) {
+            names.push("l");
+        }
+        if remixnsid.as_deref().is_some_and(|s| !s.is_empty()) {
+            names.push("remixnsid");
+        }
+        if remixsuid.as_deref().is_some_and(|s| !s.is_empty()) {
+            names.push("remixsuid");
+        }
+        names
     }
 
     pub fn is_web(&self) -> bool {
@@ -77,10 +106,12 @@ impl Session {
     pub fn redact(&self, text: &str) -> String {
         let mut out = text.to_owned();
         let secrets: Vec<&str> = match &self.auth {
-            Auth::WebCookies { remixsid, p, .. } => {
+            Auth::WebCookies { remixsid, p, l, remixnsid, remixsuid, .. } => {
                 let mut v = vec![remixsid.as_str()];
-                if let Some(p) = p.as_deref() {
-                    v.push(p);
+                for opt in [p, l, remixnsid, remixsuid] {
+                    if let Some(s) = opt.as_deref() {
+                        v.push(s);
+                    }
                 }
                 if let Some(t) = self.web_token.as_deref() {
                     v.push(t);
@@ -95,6 +126,30 @@ impl Session {
             }
         }
         out
+    }
+
+    /// Keep serialized JSON safely under Windows Credential Manager's 2560-byte blob limit.
+    pub fn serialize_bounded(&self, limit: usize) -> Result<Vec<u8>, String> {
+        let bytes = serde_json::to_vec(self).map_err(|_| "Failed to serialize VK session.")?;
+        if bytes.len() <= limit {
+            return Ok(bytes);
+        }
+        let mut trimmed = self.clone();
+        if let Auth::WebCookies { remixnsid, remixsuid, .. } = &mut trimmed.auth {
+            *remixnsid = None;
+            *remixsuid = None;
+        }
+        let bytes = serde_json::to_vec(&trimmed).map_err(|_| "Failed to serialize VK session.")?;
+        if bytes.len() <= limit {
+            return Ok(bytes);
+        }
+        trimmed.web_token = None;
+        trimmed.token_expires_at = None;
+        let bytes = serde_json::to_vec(&trimmed).map_err(|_| "Failed to serialize VK session.")?;
+        if bytes.len() <= limit {
+            return Ok(bytes);
+        }
+        Err("VK session is too large for Windows Credential Manager.".into())
     }
 }
 
@@ -119,6 +174,8 @@ mod platform {
         CRED_MAX_CREDENTIAL_BLOB_SIZE, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW,
         CredFree, CredReadW, CredWriteW,
     };
+
+    pub const MAX_BLOB: usize = CRED_MAX_CREDENTIAL_BLOB_SIZE as usize;
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -153,7 +210,7 @@ mod platform {
     }
 
     pub fn save(bytes: &[u8]) -> Result<(), String> {
-        if bytes.len() > CRED_MAX_CREDENTIAL_BLOB_SIZE as usize {
+        if bytes.len() > MAX_BLOB {
             return Err("VK session is too large for Windows Credential Manager.".into());
         }
         let mut target = wide(TARGET_NAME);
@@ -199,6 +256,8 @@ mod platform {
     use std::fs;
     use std::io::Write;
     use std::path::PathBuf;
+
+    pub const MAX_BLOB: usize = 2560;
 
     fn path() -> Result<PathBuf, String> {
         let base = std::env::var_os("XDG_CONFIG_HOME")
@@ -258,7 +317,7 @@ pub fn load() -> Result<Option<Session>, String> {
 }
 
 pub fn save(session: &Session) -> Result<(), String> {
-    let bytes = serde_json::to_vec(session).map_err(|_| "Failed to serialize VK session.")?;
+    let bytes = session.serialize_bounded(platform::MAX_BLOB)?;
     platform::save(&bytes)
 }
 

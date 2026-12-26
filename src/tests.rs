@@ -13,7 +13,7 @@ fn manifest_validates_against_honeyamp() {
     let raw = include_bytes!("../plugin.json");
     let manifest = Manifest::parse(raw).expect("plugin.json must pass honeyamp Manifest::parse");
     assert_eq!(manifest.id, "dejid9.vk-music");
-    assert_eq!(manifest.version.to_string(), "0.2.0");
+    assert_eq!(manifest.version.to_string(), "0.2.1");
     assert_eq!(manifest.runtime, honeyamp_plugins::manifest::Runtime::Native);
     assert!(manifest.provides.contains_key("honeyamp.music-source"));
     assert!(manifest.provides.contains_key("honeyamp.playback"));
@@ -256,21 +256,40 @@ fn redacts_secrets_and_validates_loopback_form() {
         auth: Auth::WebCookies {
             remixsid: "secret_sid_123".into(),
             p: Some("secret_p_456".into()),
+            l: Some("secret_l_111".into()),
+            remixnsid: Some("secret_nsid_222".into()),
+            remixsuid: None,
             user_agent: None,
         },
         user_id: Some(1),
         web_token: Some("secret_tok_789".into()),
         token_expires_at: Some(9999),
     };
-    let leaked = session.redact("bad secret_sid_123 and secret_p_456 and secret_tok_789");
+    let leaked = session.redact("bad secret_sid_123 and secret_p_456 and secret_tok_789 and secret_l_111");
     assert!(!leaked.contains("secret_"));
-    assert_eq!(session.cookie_header().as_deref(), Some("remixsid=secret_sid_123; p=secret_p_456"));
+    assert_eq!(
+        session.cookie_header().as_deref(),
+        Some("remixsid=secret_sid_123; p=secret_p_456; l=secret_l_111; remixnsid=secret_nsid_222")
+    );
+    assert!(session.serialize_bounded(2560).unwrap().len() <= 2560);
+
+    let cached = parse_cached_my_tracks(&json!({"ts": 1000, "keys": [[334765553, 1], [-200, 2]]}), 1100).unwrap();
+    assert!(cached.contains(&(334765553, 1)));
+    assert!(cached.contains(&(-200, 2)));
+    assert!(parse_cached_my_tracks(&json!({"ts": 1000, "keys": []}), 1500).is_none());
 
     assert!(parse_auth_form("csrf=wrong&remixsid=abc", "good", Lang::En).is_err());
     assert!(parse_auth_form("csrf=good&remixsid=bad;inj", "good", Lang::En).is_err());
     assert_eq!(
         parse_auth_form("csrf=good&remixsid=valid_sid&p=valid_p", "good", Lang::Ru).unwrap(),
-        Auth::WebCookies { remixsid: "valid_sid".into(), p: Some("valid_p".into()), user_agent: None }
+        Auth::WebCookies {
+            remixsid: "valid_sid".into(),
+            p: Some("valid_p".into()),
+            l: None,
+            remixnsid: None,
+            remixsuid: None,
+            user_agent: None,
+        }
     );
     assert_eq!(
         parse_auth_form("csrf=good&access_token=vk1.a.tok&user_agent=KateMobileAndroid", "good", Lang::En).unwrap(),

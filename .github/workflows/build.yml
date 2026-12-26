@@ -53,9 +53,9 @@ jobs:
       - name: Build native plugin executable
         run: cargo build --release --target x86_64-pc-windows-msvc --bin honeyamp-vk-music
       - name: Pack .hamp archive
-        run: cargo run --locked --manifest-path honeyamp/Cargo.toml -p honeyamp-plugins --example pack -- plugin.json target/x86_64-pc-windows-msvc/release/honeyamp-vk-music.exe dejid9.vk-music-0.2.0.hamp
+        run: cargo run --locked --manifest-path honeyamp/Cargo.toml -p honeyamp-plugins --example pack -- plugin.json target/x86_64-pc-windows-msvc/release/honeyamp-vk-music.exe dejid9.vk-music-0.2.1.hamp
       - uses: actions/upload-artifact@v7
         with:
           name: vk-music-windows-x86_64
-          path: dejid9.vk-music-0.2.0.hamp
+          path: dejid9.vk-music-0.2.1.hamp
           if-no-files-found: error

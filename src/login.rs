@@ -84,7 +84,7 @@ impl Wizard {
             Outcome::Save(auth) => {
                 let mut session = Session { auth, user_id: None, web_token: None, token_expires_at: None };
                 let verify = {
-                    let mut client = VkClient { session: session.clone(), lang: self.lang };
+                    let mut client = VkClient::from_session(session.clone(), self.lang);
                     let res = client.current_user();
                     session = client.session;
                     res
@@ -237,7 +237,14 @@ pub fn parse_auth_form(body: &str, expected_csrf: &str, lang: Lang) -> Result<Au
         } else {
             return Err(lang.text("Некорректное значение куки p.", "Invalid p cookie value.").into());
         };
-        return Ok(Auth::WebCookies { remixsid, p: p_opt, user_agent: ua });
+        return Ok(Auth::WebCookies {
+            remixsid,
+            p: p_opt,
+            l: None,
+            remixnsid: None,
+            remixsuid: None,
+            user_agent: ua,
+        });
     }
     if !access_token.is_empty() {
         if !validate_secret_value(&access_token, 1024) {

@@ -7,7 +7,7 @@ mod login;
 mod login_window;
 mod mapping;
 
-use api::{VkClient, VkError};
+use api::{VkClient, VkError, call_with_token, fetch_my_track_keys};
 use honeyamp_plugin_sdk::Request;
 use honeyamp_plugin_sdk::source::{Layout, Navigation, Page};
 use locale::Lang;
@@ -23,6 +23,8 @@ use std::process::{Child, Stdio};
 
 const PAGE_SIZE: u32 = 24;
 const MAX_PLAYLIST_ITEMS: u32 = 100;
+const MY_TRACKS_CACHE_KEY: &str = "my_tracks";
+const MY_TRACKS_TTL_SECS: u64 = 180;
 
 type Reply = Result<Value, String>;
 
@@ -113,7 +115,13 @@ fn start_login_window(context: &Value, lang: Lang) -> Result<LoginState, String>
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|_| lang.text("Не удалось открыть окно входа. Попробуйте :vk-login-manual.", "Could not open sign-in window. Try :vk-login-manual.").to_owned())?;
+        .map_err(|_| {
+            lang.text(
+                "Не удалось открыть окно входа. Попробуйте :vk-login-manual.",
+                "Could not open sign-in window. Try :vk-login-manual.",
+            )
+            .to_owned()
+        })?;
     Ok(LoginState::Window { child, profile_dir })
 }
 
@@ -160,11 +168,19 @@ fn action_run(params: &Value, login_state: &mut Option<LoginState>) -> Reply {
         }
         "logout" => {
             credentials::delete()?;
-            Ok(json!({
+            let reply = json!({
                 "message": lang.text(
                     "Вы вышли из ВК Музыки. Учётные данные удалены.",
                     "Signed out of VK Music. Credentials removed."
                 )
+            });
+            Ok(json!({
+                "$call": {
+                    "method": "storage.remove",
+                    "on_error": true,
+                    "params": {"area": "cache", "key": MY_TRACKS_CACHE_KEY},
+                    "state": {"op": "emit_reply", "reply": reply}
+                }
             }))
         }
         "check" => {
@@ -259,6 +275,7 @@ fn handle_like(selection: &Value, add: bool, lang: Lang) -> Reply {
     let id_str = selection["id"].as_str().ok_or("Invalid selection.")?;
     let update = selection["actions"].is_array();
     let mut client = VkClient::from_store(lang).map_err(|e| e.message(lang))?;
+    let mut invalidate_cache = false;
 
     if let Some(track) = VkTrackId::parse_item_id(id_str) {
         let oid = track.owner_id.to_string();
@@ -269,6 +286,7 @@ fn handle_like(selection: &Value, add: bool, lang: Lang) -> Reply {
         }
         let method = if add { "audio.add" } else { "audio.delete" };
         client.call(method, &params).map_err(|e| e.message(lang))?;
+        invalidate_cache = true;
     } else if let Some(pl) = VkPlaylistId::parse_item_id(id_str) {
         let uid = client.ensure_user_id().map_err(|e| e.message(lang))?;
         if !add && pl.owner_id == uid {
@@ -310,6 +328,16 @@ fn handle_like(selection: &Value, add: bool, lang: Lang) -> Reply {
     if update {
         reply["item_state"] = json!({"liked": add, "actions": like_actions(add)});
     }
+    if invalidate_cache {
+        return Ok(json!({
+            "$call": {
+                "method": "storage.remove",
+                "on_error": true,
+                "params": {"area": "cache", "key": MY_TRACKS_CACHE_KEY},
+                "state": {"op": "emit_reply", "reply": reply}
+            }
+        }));
+    }
     Ok(reply)
 }
 
@@ -320,8 +348,6 @@ fn interface_call(v: &Value) -> Reply {
     if !params.is_object() {
         return Err("Expected params object.".into());
     }
-    // Always read settings so `metadata`, `queue_metadata`, `radio.next`, and `resolve`
-    // agree 100% on `sequential` and never trigger honeyamp's `"stream format changed"` check.
     let op = match (iface, method) {
         ("honeyamp.music-source", "describe") => "describe",
         ("honeyamp.music-source", "browse") => "browse",
@@ -335,15 +361,82 @@ fn interface_call(v: &Value) -> Reply {
     Ok(json!({"$call": {"method": "settings.get", "params": {}, "state": {"op": op, "params": params}}}))
 }
 
+fn needs_my_tracks_cache(op: &str, params: &Value) -> bool {
+    match op {
+        "detail" | "search" => true,
+        "browse" => params["tab"] == "explore",
+        _ => false,
+    }
+}
+
+fn parse_cached_my_tracks(value: &Value, now: u64) -> Option<HashSet<(i64, u64)>> {
+    let ts = value["ts"].as_u64()?;
+    if now.saturating_sub(ts) > MY_TRACKS_TTL_SECS {
+        return None;
+    }
+    let arr = value["keys"].as_array()?;
+    let mut keys = HashSet::with_capacity(arr.len());
+    for pair in arr {
+        let oid = pair[0].as_i64()?;
+        let id = pair[1].as_u64()?;
+        keys.insert((oid, id));
+    }
+    Some(keys)
+}
+
+fn cache_my_tracks_reply(reply: Value, keys: &HashSet<(i64, u64)>) -> Value {
+    let pairs: Vec<Value> = keys.iter().map(|(o, i)| json!([o, i])).collect();
+    let value = json!({"ts": credentials::unix_now(), "keys": pairs});
+    json!({
+        "$call": {
+            "method": "storage.set",
+            "on_error": true,
+            "params": {"area": "cache", "key": MY_TRACKS_CACHE_KEY, "value": value},
+            "state": {"op": "emit_reply", "reply": reply}
+        }
+    })
+}
+
 fn resume(v: &Value) -> Reply {
     let state = &v["state"];
+    let op = state["op"].as_str().unwrap_or_default();
+    if op == "emit_reply" {
+        return Ok(state["reply"].clone());
+    }
+    if op == "exec_with_cache" {
+        let params = &state["params"];
+        let sequential = state["sequential"].as_bool().unwrap_or(true);
+        let source_op = state["source_op"].as_str().unwrap_or_default();
+        let cached = if v["error"].is_null() {
+            parse_cached_my_tracks(&v["result"]["value"], credentials::unix_now())
+        } else {
+            None
+        };
+        return source_call(source_op, params, sequential, cached);
+    }
     let settings = &v["result"];
     let params = &state["params"];
     let sequential = !settings["seekable-streams"].as_bool().unwrap_or(false);
-    match state["op"].as_str().unwrap_or_default() {
+    match op {
         "describe" => Ok(describe(params, settings)),
         "browse" | "detail" | "search" => {
-            source_call(state["op"].as_str().unwrap_or_default(), params, sequential)
+            if needs_my_tracks_cache(op, params) {
+                Ok(json!({
+                    "$call": {
+                        "method": "storage.get",
+                        "on_error": true,
+                        "params": {"area": "cache", "key": MY_TRACKS_CACHE_KEY},
+                        "state": {
+                            "op": "exec_with_cache",
+                            "source_op": op,
+                            "params": params,
+                            "sequential": sequential
+                        }
+                    }
+                }))
+            } else {
+                source_call(op, params, sequential, None)
+            }
         }
         "resolve" => playback_resolve(params, sequential),
         "metadata" => playback_metadata(params, sequential),
@@ -401,30 +494,60 @@ fn membership(raw: &Value, my_keys: Option<&HashSet<(i64, u64)>>) -> Option<bool
     Some(keys.contains(&(oid, id)))
 }
 
-fn source_call(method: &str, params: &Value, sequential: bool) -> Reply {
+struct LookupCache {
+    keys: Option<HashSet<(i64, u64)>>,
+    dirty: bool,
+}
+
+impl LookupCache {
+    fn from_cached(cached: Option<HashSet<(i64, u64)>>) -> Self {
+        Self { keys: cached, dirty: false }
+    }
+
+    fn finish(self, reply: Value) -> Value {
+        if self.dirty
+            && let Some(ref keys) = self.keys
+        {
+            cache_my_tracks_reply(reply, keys)
+        } else {
+            reply
+        }
+    }
+}
+
+fn source_call(method: &str, params: &Value, sequential: bool, cached_keys: Option<HashSet<(i64, u64)>>) -> Reply {
     let caps = Caps::from_params(params);
     let page = parse_cursor(&params["cursor"])?;
     let allow = HostAllowlist::global();
     let mut client = VkClient::from_store(caps.lang).map_err(|e| e.message(caps.lang))?;
+    let mut cache = LookupCache::from_cached(cached_keys);
 
     match method {
         "browse" => {
             let tab = params["tab"].as_str().unwrap_or("home");
-            browse(&mut client, tab, page, caps, allow, sequential)
+            browse(&mut client, tab, page, caps, allow, sequential, &mut cache)
         }
         "detail" => {
             let id = params["id"].as_str().ok_or("Missing item ID.")?;
-            detail(&mut client, id, page, caps, allow, sequential)
+            detail(&mut client, id, page, caps, allow, sequential, &mut cache)
         }
         "search" => {
             let query = params["query"].as_str().unwrap_or_default().trim();
-            search(&mut client, query, page, caps, allow, sequential)
+            search(&mut client, query, page, caps, allow, sequential, &mut cache)
         }
         _ => Err("Unknown music-source method.".into()),
     }
 }
 
-fn browse(client: &mut VkClient, tab: &str, page: u32, caps: Caps, allow: &HostAllowlist, sequential: bool) -> Reply {
+fn browse(
+    client: &mut VkClient,
+    tab: &str,
+    page: u32,
+    caps: Caps,
+    allow: &HostAllowlist,
+    sequential: bool,
+    cache: &mut LookupCache,
+) -> Reply {
     let uid = client.ensure_user_id().map_err(|e| e.message(caps.lang))?;
     match tab {
         "home" => {
@@ -433,10 +556,12 @@ fn browse(client: &mut VkClient, tab: &str, page: u32, caps: Caps, allow: &HostA
             }
             browse_home(client, uid, caps, allow, sequential)
         }
-        "library-tracks" => browse_tracks(client, uid, None, None, page, caps, allow, TrackLikeMode::AllLiked, sequential),
+        "library-tracks" => {
+            browse_tracks(client, uid, None, None, page, caps, allow, TrackLikeMode::AllLiked, sequential, Some(cache))
+        }
         "library-playlists" => browse_playlists(client, uid, "owned,followed", page, caps, allow, Some(false), uid),
         "library-albums" => browse_playlists(client, uid, "albums", page, caps, allow, Some(true), uid),
-        "explore" => browse_recommendations(client, uid, None, page, caps, allow, sequential),
+        "explore" => browse_recommendations(client, uid, None, page, caps, allow, sequential, cache),
         _ => Err("Unknown tab.".into()),
     }
 }
@@ -503,10 +628,44 @@ pub fn build_home_page(
 }
 
 fn browse_home(client: &mut VkClient, uid: i64, caps: Caps, allow: &HostAllowlist, sequential: bool) -> Reply {
+    let token = client.ensure_token(false).map_err(|e| e.message(caps.lang))?;
     let uid_s = uid.to_string();
-    let playlists = client
-        .call("audio.getPlaylists", &[("owner_id", &uid_s), ("filters", "owned,followed"), ("count", "8"), ("offset", "0")])
-        .ok()
+    let (pl_res, alb_res, tr_res) = std::thread::scope(|s| {
+        let agent = &client.agent;
+        let session = &client.session;
+        let lang = caps.lang;
+        let tok = token.as_str();
+        let u = uid_s.as_str();
+        let h_pl = s.spawn(move || {
+            call_with_token(
+                agent,
+                session,
+                tok,
+                lang,
+                "audio.getPlaylists",
+                &[("owner_id", u), ("filters", "owned,followed"), ("count", "8"), ("offset", "0")],
+            )
+            .ok()
+        });
+        let h_alb = s.spawn(move || {
+            call_with_token(
+                agent,
+                session,
+                tok,
+                lang,
+                "audio.getPlaylists",
+                &[("owner_id", u), ("filters", "albums"), ("count", "8"), ("offset", "0")],
+            )
+            .ok()
+        });
+        let h_tr = s.spawn(move || {
+            call_with_token(agent, session, tok, lang, "audio.get", &[("owner_id", u), ("count", "12"), ("offset", "0")])
+                .ok()
+        });
+        (h_pl.join().ok().flatten(), h_alb.join().ok().flatten(), h_tr.join().ok().flatten())
+    });
+
+    let playlists = pl_res
         .map(|resp| {
             resp["items"]
                 .as_array()
@@ -517,9 +676,7 @@ fn browse_home(client: &mut VkClient, uid: i64, caps: Caps, allow: &HostAllowlis
         })
         .unwrap_or_default();
 
-    let albums = client
-        .call("audio.getPlaylists", &[("owner_id", &uid_s), ("filters", "albums"), ("count", "8"), ("offset", "0")])
-        .ok()
+    let albums = alb_res
         .map(|resp| {
             resp["items"]
                 .as_array()
@@ -530,9 +687,7 @@ fn browse_home(client: &mut VkClient, uid: i64, caps: Caps, allow: &HostAllowlis
         })
         .unwrap_or_default();
 
-    let recent_tracks = client
-        .call("audio.get", &[("owner_id", &uid_s), ("count", "12"), ("offset", "0")])
-        .ok()
+    let recent_tracks = tr_res
         .map(|resp| {
             resp["items"]
                 .as_array()
@@ -570,6 +725,7 @@ fn browse_tracks(
     allow: &HostAllowlist,
     like_mode: TrackLikeMode<'_>,
     sequential: bool,
+    save_cache: Option<&mut LookupCache>,
 ) -> Reply {
     let oid = owner_id.to_string();
     let offset = page.saturating_mul(PAGE_SIZE).to_string();
@@ -586,6 +742,36 @@ fn browse_tracks(
         }
     }
     let resp = client.call("audio.get", &params).map_err(|e| e.message(caps.lang))?;
+    let reply = build_tracks_reply(&resp, album_id, heading_meta, page, caps, allow, like_mode, sequential);
+    if matches!(like_mode, TrackLikeMode::AllLiked)
+        && page == 0
+        && let Some(cache) = save_cache
+        && let Some(rows) = resp["items"].as_array()
+        && resp["count"].as_u64().is_some_and(|total| total == rows.len() as u64 && total <= 1000)
+    {
+        let mut keys = HashSet::with_capacity(rows.len());
+        for item in rows {
+            if let (Some(o), Some(i)) = (item["owner_id"].as_i64(), item["id"].as_u64()) {
+                keys.insert((o, i));
+            }
+        }
+        return Ok(cache_my_tracks_reply(reply, &keys));
+    }
+    let _ = save_cache;
+    Ok(reply)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_tracks_reply(
+    resp: &Value,
+    album_id: Option<&VkPlaylistId>,
+    heading_meta: Option<AlbumHeading<'_>>,
+    page: u32,
+    caps: Caps,
+    allow: &HostAllowlist,
+    like_mode: TrackLikeMode<'_>,
+    sequential: bool,
+) -> Value {
     let total = resp["count"].as_u64().unwrap_or(0);
     let rows = resp["items"].as_array().map(Vec::as_slice).unwrap_or_default();
     let alb_id_str = album_id.map(VkPlaylistId::to_item_id);
@@ -621,7 +807,7 @@ fn browse_tracks(
     if caps.action_labels {
         reply["action_labels"] = locale::action_labels(caps.lang);
     }
-    Ok(reply)
+    reply
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -656,6 +842,7 @@ fn browse_playlists(
     Ok(reply)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn browse_recommendations(
     client: &mut VkClient,
     user_id: i64,
@@ -664,22 +851,45 @@ fn browse_recommendations(
     caps: Caps,
     allow: &HostAllowlist,
     sequential: bool,
+    cache: &mut LookupCache,
 ) -> Reply {
+    let token = client.ensure_token(false).map_err(|e| e.message(caps.lang))?;
     let offset = page.saturating_mul(PAGE_SIZE).to_string();
     let count = PAGE_SIZE.to_string();
     let uid_s = user_id.to_string();
-    let my_keys = client.my_track_keys(user_id);
-    let mut params = vec![("offset", offset.as_str()), ("count", count.as_str())];
-    if let Some(target) = target_audio {
-        params.push(("target_audio", target));
-    } else {
-        params.push(("user_id", &uid_s));
+    let need_keys = cache.keys.is_none();
+    let (resp, fetched_keys) = std::thread::scope(|s| {
+        let agent = &client.agent;
+        let session = &client.session;
+        let lang = caps.lang;
+        let tok = token.as_str();
+        let off = offset.as_str();
+        let cnt = count.as_str();
+        let u = uid_s.as_str();
+        let h_rec = s.spawn(move || {
+            let mut params = vec![("offset", off), ("count", cnt)];
+            if let Some(target) = target_audio {
+                params.push(("target_audio", target));
+            } else {
+                params.push(("user_id", u));
+            }
+            call_with_token(agent, session, tok, lang, "audio.getRecommendations", &params)
+        });
+        let h_keys = need_keys.then(|| s.spawn(move || fetch_my_track_keys(session, tok, lang, user_id)));
+        (
+            h_rec.join().unwrap_or(Err(VkError::Network)),
+            h_keys.and_then(|h| h.join().ok().flatten()),
+        )
+    });
+    if let Some(keys) = fetched_keys {
+        cache.keys = Some(keys);
+        cache.dirty = true;
     }
-    let resp = client.call("audio.getRecommendations", &params).map_err(|e| e.message(caps.lang))?;
+    let resp = resp.map_err(|e| e.message(caps.lang))?;
     let rows = resp["items"].as_array().map(Vec::as_slice).unwrap_or_default();
     let items: Vec<Value> = rows
         .iter()
-        .filter_map(|v| track_item(v, caps, allow, membership(v, my_keys.as_ref()), None, None, sequential))
+        .filter_map(|v| track_item(v, caps, allow, membership(v, cache.keys.as_ref()), None, None, sequential))
         .collect();
     let more = rows.len() >= PAGE_SIZE as usize;
     let next = more.then(|| (page + 1).to_string());
@@ -687,19 +897,27 @@ fn browse_recommendations(
     if caps.action_labels {
         reply["action_labels"] = locale::action_labels(caps.lang);
     }
-    Ok(reply)
+    Ok(std::mem::replace(cache, LookupCache::from_cached(None)).finish(reply))
 }
 
-fn detail(client: &mut VkClient, id: &str, page: u32, caps: Caps, allow: &HostAllowlist, sequential: bool) -> Reply {
+fn detail(
+    client: &mut VkClient,
+    id: &str,
+    page: u32,
+    caps: Caps,
+    allow: &HostAllowlist,
+    sequential: bool,
+    cache: &mut LookupCache,
+) -> Reply {
     if let Some(tab) = id.strip_prefix("tab:") {
-        return browse(client, tab, page, caps, allow, sequential);
+        return browse(client, tab, page, caps, allow, sequential, cache);
     }
     if let Some(rest) = id.strip_prefix("find:") {
         let (kind, term) = rest.split_once(':').ok_or("Invalid search link.")?;
-        return search_kind(client, kind, term, page, caps, allow, sequential);
+        return search_kind(client, kind, term, page, caps, allow, sequential, cache);
     }
     if let Some(artist_id) = id.strip_prefix("songs:").filter(|s| valid_artist_id(s)) {
-        return artist_tracks(client, artist_id, page, caps, allow, sequential);
+        return artist_tracks(client, artist_id, page, caps, allow, sequential, cache);
     }
     if let Some(artist_id) = id.strip_prefix("records:").filter(|s| valid_artist_id(s)) {
         return artist_albums(client, artist_id, page, caps, allow);
@@ -708,34 +926,102 @@ fn detail(client: &mut VkClient, id: &str, page: u32, caps: Caps, allow: &HostAl
         let owner_id = owner_str.parse::<i64>().map_err(|_| "Invalid owner ID.")?;
         let my_uid = client.ensure_user_id().ok();
         if my_uid == Some(owner_id) {
-            return browse_tracks(client, owner_id, None, None, page, caps, allow, TrackLikeMode::AllLiked, sequential);
+            return browse_tracks(client, owner_id, None, None, page, caps, allow, TrackLikeMode::AllLiked, sequential, Some(cache));
         }
-        let my_keys = my_uid.and_then(|u| client.my_track_keys(u));
-        return browse_tracks(client, owner_id, None, None, page, caps, allow, TrackLikeMode::Check(my_keys.as_ref()), sequential);
+        if cache.keys.is_none()
+            && let Some(u) = my_uid
+            && let Ok(tok) = client.ensure_token(false)
+            && let Some(keys) = fetch_my_track_keys(&client.session, &tok, caps.lang, u)
+        {
+            cache.keys = Some(keys);
+            cache.dirty = true;
+        }
+        let reply = browse_tracks(
+            client,
+            owner_id,
+            None,
+            None,
+            page,
+            caps,
+            allow,
+            TrackLikeMode::Check(cache.keys.as_ref()),
+            sequential,
+            None,
+        )?;
+        return Ok(std::mem::replace(cache, LookupCache::from_cached(None)).finish(reply));
     }
     if let Some(pl) = VkPlaylistId::parse_item_id(id) {
-        return playlist_detail(client, &pl, page, caps, allow, sequential);
+        return playlist_detail(client, &pl, page, caps, allow, sequential, cache);
     }
     if let Some(track) = VkTrackId::parse_item_id(id) {
-        return track_detail(client, &track, caps, allow, sequential);
+        return track_detail(client, &track, caps, allow, sequential, cache);
     }
     if let Some(artist_id) = id.strip_prefix("artist:").filter(|s| valid_artist_id(s)) {
-        return artist_detail(client, artist_id, page, caps, allow, sequential);
+        return artist_detail(client, artist_id, page, caps, allow, sequential, cache);
     }
     Err("Unknown item ID.".into())
 }
 
-fn playlist_detail(client: &mut VkClient, pl: &VkPlaylistId, page: u32, caps: Caps, allow: &HostAllowlist, sequential: bool) -> Reply {
-    let my_uid = client.ensure_user_id().ok();
-    let my_keys = my_uid.and_then(|u| client.my_track_keys(u));
+fn playlist_detail(
+    client: &mut VkClient,
+    pl: &VkPlaylistId,
+    page: u32,
+    caps: Caps,
+    allow: &HostAllowlist,
+    sequential: bool,
+    cache: &mut LookupCache,
+) -> Reply {
+    let my_uid = client.ensure_user_id().map_err(|e| e.message(caps.lang))?;
+    let token = client.ensure_token(false).map_err(|e| e.message(caps.lang))?;
     let oid = pl.owner_id.to_string();
     let pid = pl.id.to_string();
-    let mut info_params = vec![("owner_id", oid.as_str()), ("playlist_id", pid.as_str())];
-    if let Some(ref k) = pl.access_key {
-        info_params.push(("access_key", k.as_str()));
+    let offset = page.saturating_mul(PAGE_SIZE).to_string();
+    let count = PAGE_SIZE.to_string();
+    let key_ref = pl.access_key.as_deref();
+    let need_keys = cache.keys.is_none();
+    let need_meta = page == 0;
+
+    // Fan out all independent VK API calls simultaneously to stay far under honeyamp's 5s timeout.
+    let (tracks_res, meta_res, fetched_keys) = std::thread::scope(|s| {
+        let agent = &client.agent;
+        let session = &client.session;
+        let lang = caps.lang;
+        let tok = token.as_str();
+        let o = oid.as_str();
+        let p = pid.as_str();
+        let off = offset.as_str();
+        let cnt = count.as_str();
+        let h_tracks = s.spawn(move || {
+            let mut params = vec![("owner_id", o), ("album_id", p), ("offset", off), ("count", cnt)];
+            if let Some(k) = key_ref {
+                params.push(("access_key", k));
+            }
+            call_with_token(agent, session, tok, lang, "audio.get", &params)
+        });
+        let h_meta = need_meta.then(|| {
+            s.spawn(move || {
+                let mut params = vec![("owner_id", o), ("playlist_id", p)];
+                if let Some(k) = key_ref {
+                    params.push(("access_key", k));
+                }
+                call_with_token(agent, session, tok, lang, "audio.getPlaylistById", &params).ok()
+            })
+        });
+        let h_keys = need_keys.then(|| s.spawn(move || fetch_my_track_keys(session, tok, lang, my_uid)));
+        (
+            h_tracks.join().unwrap_or(Err(VkError::Network)),
+            h_meta.and_then(|h| h.join().ok().flatten()),
+            h_keys.and_then(|h| h.join().ok().flatten()),
+        )
+    });
+
+    if let Some(keys) = fetched_keys {
+        cache.keys = Some(keys);
+        cache.dirty = true;
     }
-    let meta = client.call("audio.getPlaylistById", &info_params).ok();
-    let pl_obj = meta.as_ref().and_then(|v| {
+
+    let tracks_resp = tracks_res.map_err(|e| e.message(caps.lang))?;
+    let pl_obj = meta_res.as_ref().and_then(|v| {
         if v["playlist"].is_object() {
             Some(&v["playlist"])
         } else if v["id"].is_number() {
@@ -761,21 +1047,20 @@ fn playlist_detail(client: &mut VkClient, pl: &VkPlaylistId, page: u32, caps: Ca
         artist: album_artist.as_deref(),
     });
     // NEVER mark tracks in a user's own playlist as `liked: true` blindly — check actual My Music membership.
-    let mut reply = browse_tracks(
-        client,
-        pl.owner_id,
+    let mut reply = build_tracks_reply(
+        &tracks_resp,
         Some(pl),
         override_meta,
         page,
         caps,
         allow,
-        TrackLikeMode::Check(my_keys.as_ref()),
+        TrackLikeMode::Check(cache.keys.as_ref()),
         sequential,
-    )?;
+    );
     if page == 0
         && caps.links
         && let Some(obj) = pl_obj
-        && let Some(item) = playlist_item(obj, caps, allow, Some(pl.is_album), my_uid)
+        && let Some(item) = playlist_item(obj, caps, allow, Some(pl.is_album), Some(my_uid))
     {
         let mut heading = json!({"title": item["title"]});
         if item["subtitle"].is_string() {
@@ -791,18 +1076,66 @@ fn playlist_detail(client: &mut VkClient, pl: &VkPlaylistId, page: u32, caps: Ca
             reply["subject"] = subj;
         }
     }
-    Ok(reply)
+    Ok(std::mem::replace(cache, LookupCache::from_cached(None)).finish(reply))
 }
 
-fn artist_detail(client: &mut VkClient, artist_id: &str, page: u32, caps: Caps, allow: &HostAllowlist, sequential: bool) -> Reply {
+fn artist_detail(
+    client: &mut VkClient,
+    artist_id: &str,
+    page: u32,
+    caps: Caps,
+    allow: &HostAllowlist,
+    sequential: bool,
+    cache: &mut LookupCache,
+) -> Reply {
     if page > 0 {
-        return artist_tracks(client, artist_id, page, caps, allow, sequential);
+        return artist_tracks(client, artist_id, page, caps, allow, sequential, cache);
     }
-    let my_uid = client.ensure_user_id().ok();
-    let my_keys = my_uid.and_then(|u| client.my_track_keys(u));
-    let artist_resp = client.call("audio.getArtistById", &[("artist_id", artist_id)]).ok();
-    let tracks_resp = client.call("audio.getAudiosByArtist", &[("artist_id", artist_id), ("offset", "0"), ("count", "10")]).ok();
-    let albums_resp = client.call("audio.getAlbumsByArtist", &[("artist_id", artist_id), ("offset", "0"), ("count", "10")]).ok();
+    let my_uid = client.ensure_user_id().map_err(|e| e.message(caps.lang))?;
+    let token = client.ensure_token(false).map_err(|e| e.message(caps.lang))?;
+    let need_keys = cache.keys.is_none();
+
+    let (artist_resp, tracks_resp, albums_resp, fetched_keys) = std::thread::scope(|s| {
+        let agent = &client.agent;
+        let session = &client.session;
+        let lang = caps.lang;
+        let tok = token.as_str();
+        let h_a = s.spawn(move || call_with_token(agent, session, tok, lang, "audio.getArtistById", &[("artist_id", artist_id)]).ok());
+        let h_t = s.spawn(move || {
+            call_with_token(
+                agent,
+                session,
+                tok,
+                lang,
+                "audio.getAudiosByArtist",
+                &[("artist_id", artist_id), ("offset", "0"), ("count", "10")],
+            )
+            .ok()
+        });
+        let h_alb = s.spawn(move || {
+            call_with_token(
+                agent,
+                session,
+                tok,
+                lang,
+                "audio.getAlbumsByArtist",
+                &[("artist_id", artist_id), ("offset", "0"), ("count", "10")],
+            )
+            .ok()
+        });
+        let h_k = need_keys.then(|| s.spawn(move || fetch_my_track_keys(session, tok, lang, my_uid)));
+        (
+            h_a.join().ok().flatten(),
+            h_t.join().ok().flatten(),
+            h_alb.join().ok().flatten(),
+            h_k.and_then(|h| h.join().ok().flatten()),
+        )
+    });
+
+    if let Some(keys) = fetched_keys {
+        cache.keys = Some(keys);
+        cache.dirty = true;
+    }
 
     let mut p = Page::default();
     if let Some(ref raw) = artist_resp {
@@ -826,7 +1159,7 @@ fn artist_detail(client: &mut VkClient, artist_id: &str, page: u32, caps: Caps, 
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|v| track_item(v, caps, allow, membership(v, my_keys.as_ref()), None, None, sequential))
+            .filter_map(|v| track_item(v, caps, allow, membership(v, cache.keys.as_ref()), None, None, sequential))
             .collect();
         if !rows.is_empty() {
             let label = caps.lang.text("Популярные треки", "Popular tracks");
@@ -841,7 +1174,7 @@ fn artist_detail(client: &mut VkClient, artist_id: &str, page: u32, caps: Caps, 
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|v| playlist_item(v, caps, allow, Some(true), my_uid))
+            .filter_map(|v| playlist_item(v, caps, allow, Some(true), Some(my_uid)))
             .collect();
         if !rows.is_empty() {
             let label = caps.lang.text("Релизы", "Releases");
@@ -855,28 +1188,53 @@ fn artist_detail(client: &mut VkClient, artist_id: &str, page: u32, caps: Caps, 
     if caps.action_labels {
         reply["action_labels"] = locale::action_labels(caps.lang);
     }
-    Ok(reply)
+    Ok(std::mem::replace(cache, LookupCache::from_cached(None)).finish(reply))
 }
 
-fn artist_tracks(client: &mut VkClient, artist_id: &str, page: u32, caps: Caps, allow: &HostAllowlist, sequential: bool) -> Reply {
-    let my_keys = client.ensure_user_id().ok().and_then(|u| client.my_track_keys(u));
+fn artist_tracks(
+    client: &mut VkClient,
+    artist_id: &str,
+    page: u32,
+    caps: Caps,
+    allow: &HostAllowlist,
+    sequential: bool,
+    cache: &mut LookupCache,
+) -> Reply {
+    let my_uid = client.ensure_user_id().ok();
+    let token = client.ensure_token(false).map_err(|e| e.message(caps.lang))?;
     let offset = page.saturating_mul(PAGE_SIZE).to_string();
     let count = PAGE_SIZE.to_string();
-    let resp = client
-        .call("audio.getAudiosByArtist", &[("artist_id", artist_id), ("offset", &offset), ("count", &count)])
-        .map_err(|e| e.message(caps.lang))?;
+    let need_keys = cache.keys.is_none() && my_uid.is_some();
+    let (resp, fetched_keys) = std::thread::scope(|s| {
+        let agent = &client.agent;
+        let session = &client.session;
+        let lang = caps.lang;
+        let tok = token.as_str();
+        let off = offset.as_str();
+        let cnt = count.as_str();
+        let h_tr = s.spawn(move || {
+            call_with_token(agent, session, tok, lang, "audio.getAudiosByArtist", &[("artist_id", artist_id), ("offset", off), ("count", cnt)])
+        });
+        let h_k = need_keys.then(|| s.spawn(move || my_uid.and_then(|u| fetch_my_track_keys(session, tok, lang, u))));
+        (h_tr.join().unwrap_or(Err(VkError::Network)), h_k.and_then(|h| h.join().ok().flatten()))
+    });
+    if let Some(keys) = fetched_keys {
+        cache.keys = Some(keys);
+        cache.dirty = true;
+    }
+    let resp = resp.map_err(|e| e.message(caps.lang))?;
     let total = resp["count"].as_u64().unwrap_or(0);
     let rows = resp["items"].as_array().map(Vec::as_slice).unwrap_or_default();
     let items: Vec<Value> = rows
         .iter()
-        .filter_map(|v| track_item(v, caps, allow, membership(v, my_keys.as_ref()), None, None, sequential))
+        .filter_map(|v| track_item(v, caps, allow, membership(v, cache.keys.as_ref()), None, None, sequential))
         .collect();
     let more = !rows.is_empty() && u64::from(page.saturating_add(1).saturating_mul(PAGE_SIZE)) < total;
     let mut reply = json!({"items": items, "next_cursor": more.then(|| (page + 1).to_string())});
     if caps.action_labels {
         reply["action_labels"] = locale::action_labels(caps.lang);
     }
-    Ok(reply)
+    Ok(std::mem::replace(cache, LookupCache::from_cached(None)).finish(reply))
 }
 
 fn artist_albums(client: &mut VkClient, artist_id: &str, page: u32, caps: Caps, allow: &HostAllowlist) -> Reply {
@@ -897,12 +1255,46 @@ fn artist_albums(client: &mut VkClient, artist_id: &str, page: u32, caps: Caps, 
     Ok(reply)
 }
 
-fn track_detail(client: &mut VkClient, tid: &VkTrackId, caps: Caps, allow: &HostAllowlist, sequential: bool) -> Reply {
-    let my_keys = client.ensure_user_id().ok().and_then(|u| client.my_track_keys(u));
+fn track_detail(
+    client: &mut VkClient,
+    tid: &VkTrackId,
+    caps: Caps,
+    allow: &HostAllowlist,
+    sequential: bool,
+    cache: &mut LookupCache,
+) -> Reply {
+    let my_uid = client.ensure_user_id().ok();
+    let token = client.ensure_token(false).map_err(|e| e.message(caps.lang))?;
     let pair = tid.to_vk_param();
-    let resp = client.call("audio.getById", &[("audios", &pair)]).map_err(|e| e.message(caps.lang))?;
+    let seed = format!("{}_{}", tid.owner_id, tid.id);
+    let need_keys = cache.keys.is_none() && my_uid.is_some();
+
+    let (info_res, rec_res, fetched_keys) = std::thread::scope(|s| {
+        let agent = &client.agent;
+        let session = &client.session;
+        let lang = caps.lang;
+        let tok = token.as_str();
+        let p = pair.as_str();
+        let sd = seed.as_str();
+        let h_info = s.spawn(move || call_with_token(agent, session, tok, lang, "audio.getById", &[("audios", p)]));
+        let h_rec = s.spawn(move || {
+            call_with_token(agent, session, tok, lang, "audio.getRecommendations", &[("target_audio", sd), ("offset", "0"), ("count", "10")]).ok()
+        });
+        let h_k = need_keys.then(|| s.spawn(move || my_uid.and_then(|u| fetch_my_track_keys(session, tok, lang, u))));
+        (
+            h_info.join().unwrap_or(Err(VkError::Network)),
+            h_rec.join().ok().flatten(),
+            h_k.and_then(|h| h.join().ok().flatten()),
+        )
+    });
+    if let Some(keys) = fetched_keys {
+        cache.keys = Some(keys);
+        cache.dirty = true;
+    }
+
+    let resp = info_res.map_err(|e| e.message(caps.lang))?;
     let raw = resp.as_array().and_then(|arr| arr.first()).ok_or_else(|| VkError::NotFound.message(caps.lang))?;
-    let mut item = track_item(raw, caps, allow, membership(raw, my_keys.as_ref()), None, None, sequential)
+    let mut item = track_item(raw, caps, allow, membership(raw, cache.keys.as_ref()), None, None, sequential)
         .ok_or_else(|| VkError::NotFound.message(caps.lang))?;
     item["open"] = json!(false);
 
@@ -925,13 +1317,12 @@ fn track_detail(client: &mut VkClient, tid: &VkTrackId, caps: Caps, allow: &Host
         p.section(caps.lang.text("Трек", "Track"), Layout::Rows, [item]);
     }
 
-    let seed = format!("{}_{}", tid.owner_id, tid.id);
-    if let Ok(rec) = client.call("audio.getRecommendations", &[("target_audio", &seed), ("offset", "0"), ("count", "10")]) {
+    if let Some(rec) = rec_res {
         let rows: Vec<Value> = rec["items"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|v| track_item(v, caps, allow, membership(v, my_keys.as_ref()), None, None, sequential))
+            .filter_map(|v| track_item(v, caps, allow, membership(v, cache.keys.as_ref()), None, None, sequential))
             .collect();
         if !rows.is_empty() {
             p.section(caps.lang.text("Похожие треки", "Similar tracks"), Layout::Rows, rows);
@@ -942,10 +1333,18 @@ fn track_detail(client: &mut VkClient, tid: &VkTrackId, caps: Caps, allow: &Host
     if caps.action_labels {
         reply["action_labels"] = locale::action_labels(caps.lang);
     }
-    Ok(reply)
+    Ok(std::mem::replace(cache, LookupCache::from_cached(None)).finish(reply))
 }
 
-fn search(client: &mut VkClient, query: &str, page: u32, caps: Caps, allow: &HostAllowlist, sequential: bool) -> Reply {
+fn search(
+    client: &mut VkClient,
+    query: &str,
+    page: u32,
+    caps: Caps,
+    allow: &HostAllowlist,
+    sequential: bool,
+    cache: &mut LookupCache,
+) -> Reply {
     if query.is_empty() || query.chars().count() > 512 || query.chars().any(char::is_control) {
         return Ok(json!({"items": [], "next_cursor": null}));
     }
@@ -954,16 +1353,35 @@ fn search(client: &mut VkClient, query: &str, page: u32, caps: Caps, allow: &Hos
     }
     if let Some(target) = parse_link_or_id(query) {
         return match target {
-            LinkTarget::Track(tid) => track_detail(client, &tid, caps, allow, sequential),
-            LinkTarget::Playlist(pl) => playlist_detail(client, &pl, page, caps, allow, sequential),
-            LinkTarget::Artist(aid) => artist_detail(client, &aid, page, caps, allow, sequential),
+            LinkTarget::Track(tid) => track_detail(client, &tid, caps, allow, sequential, cache),
+            LinkTarget::Playlist(pl) => playlist_detail(client, &pl, page, caps, allow, sequential, cache),
+            LinkTarget::Artist(aid) => artist_detail(client, &aid, page, caps, allow, sequential, cache),
             LinkTarget::OwnerLibrary(oid) => {
                 let my_uid = client.ensure_user_id().ok();
                 if my_uid == Some(oid) {
-                    browse_tracks(client, oid, None, None, page, caps, allow, TrackLikeMode::AllLiked, sequential)
+                    browse_tracks(client, oid, None, None, page, caps, allow, TrackLikeMode::AllLiked, sequential, Some(cache))
                 } else {
-                    let my_keys = my_uid.and_then(|u| client.my_track_keys(u));
-                    browse_tracks(client, oid, None, None, page, caps, allow, TrackLikeMode::Check(my_keys.as_ref()), sequential)
+                    if cache.keys.is_none()
+                        && let Some(u) = my_uid
+                        && let Ok(tok) = client.ensure_token(false)
+                        && let Some(keys) = fetch_my_track_keys(&client.session, &tok, caps.lang, u)
+                    {
+                        cache.keys = Some(keys);
+                        cache.dirty = true;
+                    }
+                    let reply = browse_tracks(
+                        client,
+                        oid,
+                        None,
+                        None,
+                        page,
+                        caps,
+                        allow,
+                        TrackLikeMode::Check(cache.keys.as_ref()),
+                        sequential,
+                        None,
+                    )?;
+                    Ok(std::mem::replace(cache, LookupCache::from_cached(None)).finish(reply))
                 }
             }
         };
@@ -972,20 +1390,35 @@ fn search(client: &mut VkClient, query: &str, page: u32, caps: Caps, allow: &Hos
     if let Some((prefix, rest)) = query.split_once(':')
         && prefixes.contains(&format!("{prefix}:").as_str())
     {
-        return search_kind(client, prefix, rest.trim(), page, caps, allow, sequential);
+        return search_kind(client, prefix, rest.trim(), page, caps, allow, sequential, cache);
     }
     if caps.links && page == 0 {
-        return search_mixed(client, query, caps, allow, sequential);
+        return search_mixed(client, query, caps, allow, sequential, cache);
     }
-    search_kind(client, "track", query, page, caps, allow, sequential)
+    search_kind(client, "track", query, page, caps, allow, sequential, cache)
 }
 
 fn search_collection(client: &mut VkClient, page: u32, caps: Caps, allow: &HostAllowlist, sequential: bool) -> Reply {
     let uid = client.ensure_user_id().map_err(|e| e.message(caps.lang))?;
     if page == 0 {
-        let mut p = Page::default();
+        let token = client.ensure_token(false).map_err(|e| e.message(caps.lang))?;
         let uid_s = uid.to_string();
-        if let Ok(resp) = client.call("audio.getPlaylists", &[("owner_id", &uid_s), ("filters", "all"), ("count", "30"), ("offset", "0")]) {
+        let (pl_res, tr_res) = std::thread::scope(|s| {
+            let agent = &client.agent;
+            let session = &client.session;
+            let lang = caps.lang;
+            let tok = token.as_str();
+            let u = uid_s.as_str();
+            let h_pl = s.spawn(move || {
+                call_with_token(agent, session, tok, lang, "audio.getPlaylists", &[("owner_id", u), ("filters", "all"), ("count", "30"), ("offset", "0")]).ok()
+            });
+            let h_tr = s.spawn(move || {
+                call_with_token(agent, session, tok, lang, "audio.get", &[("owner_id", u), ("count", "24"), ("offset", "0")]).ok()
+            });
+            (h_pl.join().ok().flatten(), h_tr.join().ok().flatten())
+        });
+        let mut p = Page::default();
+        if let Some(resp) = pl_res {
             let mut albums = Vec::new();
             let mut playlists = Vec::new();
             for row in resp["items"].as_array().into_iter().flatten() {
@@ -1000,7 +1433,7 @@ fn search_collection(client: &mut VkClient, page: u32, caps: Caps, allow: &HostA
             p.section(caps.lang.text("Альбомы", "Albums"), Layout::Grid, albums);
             p.section(caps.lang.text("Плейлисты", "Playlists"), Layout::Grid, playlists);
         }
-        if let Ok(resp) = client.call("audio.get", &[("owner_id", &uid_s), ("count", "24"), ("offset", "0")]) {
+        if let Some(resp) = tr_res {
             let tracks: Vec<Value> = resp["items"]
                 .as_array()
                 .into_iter()
@@ -1018,20 +1451,60 @@ fn search_collection(client: &mut VkClient, page: u32, caps: Caps, allow: &HostA
     Ok(json!({"items": [], "next_cursor": null}))
 }
 
-fn search_mixed(client: &mut VkClient, query: &str, caps: Caps, allow: &HostAllowlist, sequential: bool) -> Reply {
+fn search_mixed(
+    client: &mut VkClient,
+    query: &str,
+    caps: Caps,
+    allow: &HostAllowlist,
+    sequential: bool,
+    cache: &mut LookupCache,
+) -> Reply {
     let my_uid = client.ensure_user_id().ok();
-    let my_keys = my_uid.and_then(|u| client.my_track_keys(u));
+    let token = client.ensure_token(false).map_err(|e| e.message(caps.lang))?;
+    let need_keys = cache.keys.is_none() && my_uid.is_some();
+
+    let (tr_res, alb_res, art_res, pl_res, fetched_keys) = std::thread::scope(|s| {
+        let agent = &client.agent;
+        let session = &client.session;
+        let lang = caps.lang;
+        let tok = token.as_str();
+        let h_tr = s.spawn(move || {
+            call_with_token(agent, session, tok, lang, "audio.search", &[("q", query), ("offset", "0"), ("count", "6"), ("auto_complete", "1")]).ok()
+        });
+        let h_alb = s.spawn(move || {
+            call_with_token(agent, session, tok, lang, "audio.searchAlbums", &[("q", query), ("offset", "0"), ("count", "5")]).ok()
+        });
+        let h_art = s.spawn(move || {
+            call_with_token(agent, session, tok, lang, "audio.searchArtists", &[("q", query), ("offset", "0"), ("count", "5")]).ok()
+        });
+        let h_pl = s.spawn(move || {
+            call_with_token(agent, session, tok, lang, "audio.searchPlaylists", &[("q", query), ("offset", "0"), ("count", "5")]).ok()
+        });
+        let h_k = need_keys.then(|| s.spawn(move || my_uid.and_then(|u| fetch_my_track_keys(session, tok, lang, u))));
+        (
+            h_tr.join().ok().flatten(),
+            h_alb.join().ok().flatten(),
+            h_art.join().ok().flatten(),
+            h_pl.join().ok().flatten(),
+            h_k.and_then(|h| h.join().ok().flatten()),
+        )
+    });
+    if let Some(keys) = fetched_keys {
+        cache.keys = Some(keys);
+        cache.dirty = true;
+    }
+
     let mut p = Page::default();
     let short_link = |kind: &str| {
         let id = format!("find:{kind}:{query}");
         (id.chars().count() <= 256).then_some(id)
     };
-    if let Ok(resp) = client.call("audio.search", &[("q", query), ("offset", "0"), ("count", "6"), ("auto_complete", "1")]) {
+    if let Some(resp) = tr_res {
         let items: Vec<Value> = resp["items"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|v| track_item(v, caps, allow, membership(v, my_keys.as_ref()), None, None, sequential))
+            .filter_map(|v| track_item(v, caps, allow, membership(v, cache.keys.as_ref()), None, None, sequential))
             .collect();
         if !items.is_empty() {
             let label = caps.lang.text("Треки", "Tracks");
@@ -1041,7 +1514,7 @@ fn search_mixed(client: &mut VkClient, query: &str, caps: Caps, allow: &HostAllo
             p.section(label, Layout::Rows, items);
         }
     }
-    if let Ok(resp) = client.call("audio.searchAlbums", &[("q", query), ("offset", "0"), ("count", "5")]) {
+    if let Some(resp) = alb_res {
         let items: Vec<Value> = resp["items"]
             .as_array()
             .into_iter()
@@ -1056,13 +1529,8 @@ fn search_mixed(client: &mut VkClient, query: &str, caps: Caps, allow: &HostAllo
             p.section(label, Layout::Grid, items);
         }
     }
-    if let Ok(resp) = client.call("audio.searchArtists", &[("q", query), ("offset", "0"), ("count", "5")]) {
-        let items: Vec<Value> = resp["items"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|v| artist_item(v, allow))
-            .collect();
+    if let Some(resp) = art_res {
+        let items: Vec<Value> = resp["items"].as_array().into_iter().flatten().filter_map(|v| artist_item(v, allow)).collect();
         if !items.is_empty() {
             let label = caps.lang.text("Исполнители", "Artists");
             if let Some(id) = short_link("artist") {
@@ -1071,7 +1539,7 @@ fn search_mixed(client: &mut VkClient, query: &str, caps: Caps, allow: &HostAllo
             p.section(label, Layout::Grid, items);
         }
     }
-    if let Ok(resp) = client.call("audio.searchPlaylists", &[("q", query), ("offset", "0"), ("count", "5")]) {
+    if let Some(resp) = pl_res {
         let items: Vec<Value> = resp["items"]
             .as_array()
             .into_iter()
@@ -1090,9 +1558,10 @@ fn search_mixed(client: &mut VkClient, query: &str, caps: Caps, allow: &HostAllo
     if caps.action_labels {
         reply["action_labels"] = locale::action_labels(caps.lang);
     }
-    Ok(reply)
+    Ok(std::mem::replace(cache, LookupCache::from_cached(None)).finish(reply))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn search_kind(
     client: &mut VkClient,
     kind: &str,
@@ -1101,6 +1570,7 @@ fn search_kind(
     caps: Caps,
     allow: &HostAllowlist,
     sequential: bool,
+    cache: &mut LookupCache,
 ) -> Reply {
     if term.is_empty() {
         let mut reply = json!({"items": [], "next_cursor": null});
@@ -1111,22 +1581,41 @@ fn search_kind(
         return Ok(reply);
     }
     let my_uid = client.ensure_user_id().ok();
-    let my_keys = if matches!(kind, "track" | "lyrics") {
-        my_uid.and_then(|u| client.my_track_keys(u))
-    } else {
-        None
-    };
+    let token = client.ensure_token(false).map_err(|e| e.message(caps.lang))?;
+    let need_keys = matches!(kind, "track" | "lyrics") && cache.keys.is_none() && my_uid.is_some();
     let offset = page.saturating_mul(PAGE_SIZE).to_string();
     let count = PAGE_SIZE.to_string();
-    let (method, grid, params): (&str, bool, Vec<(&str, &str)>) = match kind {
-        "track" => ("audio.search", false, vec![("q", term), ("offset", &offset), ("count", &count), ("auto_complete", "1")]),
-        "lyrics" => ("audio.search", false, vec![("q", term), ("offset", &offset), ("count", &count), ("lyrics", "1")]),
-        "album" => ("audio.searchAlbums", true, vec![("q", term), ("offset", &offset), ("count", &count)]),
-        "artist" => ("audio.searchArtists", true, vec![("q", term), ("offset", &offset), ("count", &count)]),
-        "playlist" => ("audio.searchPlaylists", true, vec![("q", term), ("offset", &offset), ("count", &count)]),
+    let (method, grid): (&str, bool) = match kind {
+        "track" | "lyrics" => ("audio.search", false),
+        "album" => ("audio.searchAlbums", true),
+        "artist" => ("audio.searchArtists", true),
+        "playlist" => ("audio.searchPlaylists", true),
         _ => return Err("Unknown search category.".into()),
     };
-    let resp = client.call(method, &params).map_err(|e| e.message(caps.lang))?;
+    let (resp, fetched_keys) = std::thread::scope(|s| {
+        let agent = &client.agent;
+        let session = &client.session;
+        let lang = caps.lang;
+        let tok = token.as_str();
+        let off = offset.as_str();
+        let cnt = count.as_str();
+        let h_sr = s.spawn(move || {
+            let mut params = vec![("q", term), ("offset", off), ("count", cnt)];
+            match kind {
+                "track" => params.push(("auto_complete", "1")),
+                "lyrics" => params.push(("lyrics", "1")),
+                _ => (),
+            }
+            call_with_token(agent, session, tok, lang, method, &params)
+        });
+        let h_k = need_keys.then(|| s.spawn(move || my_uid.and_then(|u| fetch_my_track_keys(session, tok, lang, u))));
+        (h_sr.join().unwrap_or(Err(VkError::Network)), h_k.and_then(|h| h.join().ok().flatten()))
+    });
+    if let Some(keys) = fetched_keys {
+        cache.keys = Some(keys);
+        cache.dirty = true;
+    }
+    let resp = resp.map_err(|e| e.message(caps.lang))?;
     let total = resp["count"].as_u64().unwrap_or(0);
     let rows = resp["items"].as_array().map(Vec::as_slice).unwrap_or_default();
     let items: Vec<Value> = rows
@@ -1135,7 +1624,7 @@ fn search_kind(
             "album" => playlist_item(v, caps, allow, Some(true), my_uid),
             "playlist" => playlist_item(v, caps, allow, Some(false), my_uid),
             "artist" => artist_item(v, allow),
-            _ => track_item(v, caps, allow, membership(v, my_keys.as_ref()), None, None, sequential),
+            _ => track_item(v, caps, allow, membership(v, cache.keys.as_ref()), None, None, sequential),
         })
         .collect();
     let more = !rows.is_empty() && u64::from(page.saturating_add(1).saturating_mul(PAGE_SIZE)) < total;
@@ -1150,7 +1639,7 @@ fn search_kind(
     if caps.action_labels {
         reply["action_labels"] = locale::action_labels(caps.lang);
     }
-    Ok(reply)
+    Ok(std::mem::replace(cache, LookupCache::from_cached(None)).finish(reply))
 }
 
 fn playback_metadata(params: &Value, sequential: bool) -> Reply {

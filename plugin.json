@@ -5,7 +5,7 @@
     "description":  "Browse, search and stream VK Music (experimental native plugin).",
     "author":  "dejid9",
     "author_link":  "https://github.com/dejid9",
-    "version":  "0.2.0",
+    "version":  "0.2.1",
     "mp3_export_folder":  "VK Music",
     "runtime":  "native",
     "license":  "GPL-3.0-or-later",
