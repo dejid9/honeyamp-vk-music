@@ -885,7 +885,7 @@ fn browse_recommendations(
         cache.dirty = true;
     }
     let resp = resp.map_err(|e| e.message(caps.lang))?;
-    let rows = resp["items"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let rows = resp["items"].as_array().or_else(|| resp.as_array()).map(Vec::as_slice).unwrap_or_default();
     let items: Vec<Value> = rows
         .iter()
         .filter_map(|v| track_item(v, caps, allow, membership(v, cache.keys.as_ref()), None, None, sequential))
@@ -1720,59 +1720,137 @@ fn playback_resolve(params: &Value, sequential: bool) -> Reply {
     Ok(reply)
 }
 
-fn radio_next(params: &Value, sequential: bool) -> Reply {
-    let caps = Caps::from_params(params);
-    let allow = HostAllowlist::global();
-    let cursor = params["cursor"].as_str().ok_or("Missing radio cursor.")?;
-    let (target_audio, offset, fetch_count, emit_limit, next_base): (Option<String>, u32, u32, usize, String) =
-        if cursor == "start:recom" {
-            (None, 0, 5, 1, "recom".into())
-        } else if let Some(rest) = cursor.strip_prefix("recom:") {
-            let off = rest.parse::<u32>().map_err(|_| "Invalid radio cursor.")?;
-            (None, off, 20, 20, "recom".into())
-        } else if let Some(seed) = cursor.strip_prefix("start:track:") {
-            let tid = VkTrackId::parse_vk_pair(seed).ok_or("Invalid radio seed.")?;
-            (Some(format!("{}_{}", tid.owner_id, tid.id)), 0, 5, 1, format!("seed:{}_{}", tid.owner_id, tid.id))
-        } else if let Some(rest) = cursor.strip_prefix("seed:") {
-            let (seed, off_s) = rest.rsplit_once(':').ok_or("Invalid radio cursor.")?;
-            let tid = VkTrackId::parse_vk_pair(seed).ok_or("Invalid radio cursor.")?;
-            let off = off_s.parse::<u32>().map_err(|_| "Invalid radio cursor.")?;
-            (Some(format!("{}_{}", tid.owner_id, tid.id)), off, 20, 20, format!("seed:{}_{}", tid.owner_id, tid.id))
-        } else {
-            return Err("Invalid radio cursor.".into());
-        };
-    let mut client = VkClient::from_store(caps.lang).map_err(|e| e.message(caps.lang))?;
-    let uid_s = if target_audio.is_none() {
-        Some(client.ensure_user_id().map_err(|e| e.message(caps.lang))?.to_string())
-    } else {
-        None
-    };
-    let off_s = offset.to_string();
-    let count_s = fetch_count.to_string();
-    let mut req_params = vec![("offset", off_s.as_str()), ("count", count_s.as_str())];
-    if let Some(ref seed) = target_audio {
-        req_params.push(("target_audio", seed.as_str()));
-    } else if let Some(ref uid) = uid_s {
-        req_params.push(("user_id", uid.as_str()));
-    }
-    let resp = client.call("audio.getRecommendations", &req_params).map_err(|e| e.message(caps.lang))?;
-    let rows = resp["items"].as_array().map(Vec::as_slice).unwrap_or_default();
+fn vk_rows(resp: &Value) -> &[Value] {
+    resp["items"].as_array().or_else(|| resp.as_array()).map(Vec::as_slice).unwrap_or_default()
+}
+
+pub(crate) fn collect_radio_items(
+    rows: &[Value],
+    caps: Caps,
+    allow: &HostAllowlist,
+    sequential: bool,
+    emit_limit: usize,
+) -> (Vec<Value>, u32) {
     let mut items = Vec::new();
     let mut consumed = 0u32;
+    let mut fallback: Option<(u32, Value)> = None;
     for raw in rows {
         consumed += 1;
         if let Some(tid) = mapping::track_id_from_value(raw)
             && raw["content_restricted"].as_u64().is_none_or(|c| c == 0)
             && let Some(meta) = stream_metadata(raw, caps, allow, None, sequential)
         {
-            items.push(json!({"id": tid.to_item_id(), "stream": meta}));
-            if items.len() >= emit_limit {
-                break;
+            let entry = json!({"id": tid.to_item_id(), "stream": meta});
+            if mapping::is_playable_track(raw) {
+                items.push(entry);
+                if items.len() >= emit_limit {
+                    break;
+                }
+            } else if fallback.is_none() {
+                fallback = Some((consumed, entry));
             }
         }
     }
+    if items.is_empty()
+        && let Some((idx, entry)) = fallback
+    {
+        return (vec![entry], idx);
+    }
+    (items, consumed)
+}
+
+fn radio_next(params: &Value, sequential: bool) -> Reply {
+    let started = std::time::Instant::now();
+    let caps = Caps::from_params(params);
+    let allow = HostAllowlist::global();
+    let cursor = params["cursor"].as_str().ok_or("Missing radio cursor.")?;
+    let is_start = cursor.starts_with("start:");
+    let (target_audio, offset, fetch_count, emit_limit, mut next_base): (Option<String>, u32, u32, usize, String) =
+        if cursor == "start:recom" {
+            (None, 0, 25, 1, "recom".into())
+        } else if let Some(rest) = cursor.strip_prefix("recom:") {
+            let off = rest.parse::<u32>().map_err(|_| "Invalid radio cursor.")?;
+            (None, off, 25, 25, "recom".into())
+        } else if let Some(seed) = cursor.strip_prefix("start:track:") {
+            let tid = VkTrackId::parse_vk_pair(seed).ok_or("Invalid radio seed.")?;
+            (Some(format!("{}_{}", tid.owner_id, tid.id)), 0, 25, 1, format!("seed:{}_{}", tid.owner_id, tid.id))
+        } else if let Some(rest) = cursor.strip_prefix("seed:") {
+            let (seed, off_s) = rest.rsplit_once(':').ok_or("Invalid radio cursor.")?;
+            let tid = VkTrackId::parse_vk_pair(seed).ok_or("Invalid radio cursor.")?;
+            let off = off_s.parse::<u32>().map_err(|_| "Invalid radio cursor.")?;
+            (Some(format!("{}_{}", tid.owner_id, tid.id)), off, 25, 25, format!("seed:{}_{}", tid.owner_id, tid.id))
+        } else {
+            return Err("Invalid radio cursor.".into());
+        };
+    let mut client = VkClient::from_store(caps.lang).map_err(|e| e.message(caps.lang))?;
+    let uid = if target_audio.is_none() {
+        Some(client.ensure_user_id().map_err(|e| e.message(caps.lang))?)
+    } else {
+        None
+    };
+    let uid_s = uid.map(|u| u.to_string());
+    let off_s = offset.to_string();
+    let count_s = fetch_count.to_string();
+    let mut req_params = vec![("offset", off_s.as_str()), ("count", count_s.as_str())];
+    if let Some(ref seed) = target_audio {
+        req_params.push(("target_audio", seed.as_str()));
+    } else if let Some(ref u) = uid_s {
+        req_params.push(("user_id", u.as_str()));
+    }
+    let resp = client.call("audio.getRecommendations", &req_params).map_err(|e| e.message(caps.lang))?;
+    let mut rows_len = vk_rows(&resp).len();
+    let (mut items, mut consumed) = collect_radio_items(vk_rows(&resp), caps, allow, sequential, emit_limit);
+
+    // Fallback for `start:recom` when `user_id` yields no usable tracks.
+    if items.is_empty()
+        && cursor == "start:recom"
+        && started.elapsed() < std::time::Duration::from_millis(2400)
+        && let Ok(resp2) = client.call("audio.getRecommendations", &[("offset", "0"), ("count", "25")])
+    {
+        let r2 = vk_rows(&resp2);
+        let (i2, c2) = collect_radio_items(r2, caps, allow, sequential, emit_limit);
+        if !i2.is_empty() {
+            rows_len = r2.len();
+            items = i2;
+            consumed = c2;
+        }
+    }
+    if items.is_empty()
+        && cursor == "start:recom"
+        && let Some(ref u) = uid_s
+        && started.elapsed() < std::time::Duration::from_millis(2600)
+        && let Ok(mine) = client.call("audio.get", &[("owner_id", u.as_str()), ("offset", "0"), ("count", "5")])
+        && let Some(seed_tid) = vk_rows(&mine).iter().find_map(mapping::track_id_from_value)
+    {
+        let seed_param = format!("{}_{}", seed_tid.owner_id, seed_tid.id);
+        if let Ok(resp3) = client.call(
+            "audio.getRecommendations",
+            &[("target_audio", seed_param.as_str()), ("offset", "0"), ("count", "25")],
+        ) {
+            let r3 = vk_rows(&resp3);
+            let (i3, c3) = collect_radio_items(r3, caps, allow, sequential, emit_limit);
+            if !i3.is_empty() {
+                rows_len = r3.len();
+                items = i3;
+                consumed = c3;
+                next_base = format!("seed:{seed_param}");
+            }
+        }
+    }
+    if is_start && items.is_empty() {
+        return Err(caps
+            .lang
+            .text(
+                "ВК не вернул доступных треков для запуска рекомендаций.",
+                "VK returned no playable tracks to start recommendations.",
+            )
+            .into());
+    }
     let next_offset = offset.saturating_add(consumed);
-    let has_more = !items.is_empty() && consumed > 0 && rows.len() >= fetch_count as usize && next_offset < 1000;
+    let has_more = !items.is_empty()
+        && consumed > 0
+        && ((consumed as usize) < rows_len || rows_len >= fetch_count as usize)
+        && next_offset < 1000;
     let next_cursor = has_more.then(|| format!("{next_base}:{next_offset}"));
     let mut reply = json!({"items": items, "next_cursor": next_cursor});
     if !caps.stream_details {

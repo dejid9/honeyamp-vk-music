@@ -13,7 +13,7 @@ fn manifest_validates_against_honeyamp() {
     let raw = include_bytes!("../plugin.json");
     let manifest = Manifest::parse(raw).expect("plugin.json must pass honeyamp Manifest::parse");
     assert_eq!(manifest.id, "dejid9.vk-music");
-    assert_eq!(manifest.version.to_string(), "0.2.1");
+    assert_eq!(manifest.version.to_string(), "0.2.2");
     assert_eq!(manifest.runtime, honeyamp_plugins::manifest::Runtime::Native);
     assert!(manifest.provides.contains_key("honeyamp.music-source"));
     assert!(manifest.provides.contains_key("honeyamp.playback"));
@@ -24,6 +24,10 @@ fn manifest_validates_against_honeyamp() {
     assert!(manifest.permissions.contains(&honeyamp_plugins::Permission::NativeCode));
     assert!(manifest.permissions.contains(&honeyamp_plugins::Permission::Network("web.api.vk.ru".into())));
     assert!(manifest.permissions.contains(&honeyamp_plugins::Permission::Network("psv4.vkuseraudio.ru".into())));
+    assert!(manifest.permissions.contains(&honeyamp_plugins::Permission::Network("sun9-51.vkuserphoto.ru".into())));
+    assert!(manifest.permissions.contains(&honeyamp_plugins::Permission::Network("sun1-88.vkuserphoto.ru".into())));
+    assert!(manifest.permissions.contains(&honeyamp_plugins::Permission::Network("sun9-68.vkuserphoto.ru".into())));
+    assert!(manifest.permissions.contains(&honeyamp_plugins::Permission::Network("pp.userapi.com".into())));
     assert!(manifest.permissions.contains(&honeyamp_plugins::Permission::AudioRedirect("vkuseraudio.ru".into())));
     assert!(manifest.translations.contains_key("ru"));
     assert!(manifest.translations.contains_key("en"));
@@ -304,4 +308,29 @@ fn redacts_secrets_and_validates_loopback_form() {
         handle_request("GET /nonce HTTP/1.1\r\nHost: 127.0.0.1:9999\r\n\r\n", "127.0.0.1:9999", "/nonce", "c", Lang::Ru),
         Outcome::Form { status: "200 OK", .. }
     ));
+}
+
+#[test]
+fn collect_radio_items_skips_restricted_and_prefers_playable() {
+    let allow = HostAllowlist::global();
+    let caps = Caps::from_params(&json!({"locale": "ru"}));
+    let rows = vec![
+        json!({"owner_id": 1, "id": 1, "title": "Restricted", "duration": 120, "content_restricted": 1, "is_licensed": true}),
+        json!({"owner_id": 1, "id": 2, "title": "NoUrl", "duration": 120, "url": ""}),
+        json!({"owner_id": 1, "id": 3, "title": "Playable", "duration": 180, "is_licensed": true}),
+    ];
+    let (items, consumed) = collect_radio_items(&rows, caps, allow, true, 1);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], "track:1:3");
+    assert_eq!(consumed, 3);
+
+    // Falls back to non-restricted item if none explicitly marked playable.
+    let (fb, fb_consumed) = collect_radio_items(&rows[..2], caps, allow, true, 1);
+    assert_eq!(fb.len(), 1);
+    assert_eq!(fb[0]["id"], "track:1:2");
+    assert_eq!(fb_consumed, 2);
+
+    // Playlist cover from sun9-51 and thumbs fallback.
+    let pl_art = json!({"thumbs": [{"photo_300": "https://sun9-51.vkuserphoto.ru/cover.jpg"}]});
+    assert_eq!(extract_artwork(&pl_art, allow).as_deref(), Some("https://sun9-51.vkuserphoto.ru/cover.jpg"));
 }

@@ -336,8 +336,7 @@ pub fn extract_artwork(v: &Value, allow: &HostAllowlist) -> Option<String> {
         return Some(url);
     }
     if let Some(thumbs) = v["thumbs"].as_array()
-        && let Some(first) = thumbs.first()
-        && let Some(url) = pick_photo_object(first, allow)
+        && let Some(url) = thumbs.iter().find_map(|entry| pick_photo_object(entry, allow))
     {
         return Some(url);
     }
@@ -529,6 +528,16 @@ pub struct AlbumOverride<'a> {
     pub artist: Option<&'a str>,
 }
 
+pub fn is_playable_track(track: &Value) -> bool {
+    let restricted = track["content_restricted"].as_u64().is_some_and(|c| c > 0);
+    if restricted {
+        return false;
+    }
+    track["url"].as_str().is_some_and(|u| normalize_audio_url(u).is_some())
+        || resolve_audio_url(track).is_some()
+        || track["is_licensed"].as_bool() == Some(true)
+}
+
 pub fn track_item(
     track: &Value,
     caps: Caps,
@@ -549,11 +558,7 @@ pub fn track_item(
     if !artist.is_empty() {
         sub_parts.push(artist);
     }
-    let playable = track["url"].as_str().is_some_and(|u| normalize_audio_url(u).is_some())
-        || resolve_audio_url(track).is_some()
-        || track["is_licensed"].as_bool() == Some(true);
-    let restricted = track["content_restricted"].as_u64().is_some_and(|c| c > 0);
-    let can_play = playable && !restricted;
+    let can_play = is_playable_track(track);
     if !can_play {
         sub_parts.insert(0, caps.lang.text("Недоступно", "Unavailable").into());
     }
