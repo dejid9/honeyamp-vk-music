@@ -79,7 +79,7 @@ fn describe_home_links_and_playlist_tracks_stay_clean() {
     assert_eq!(ru["tabs"][0]["id"], "library-tracks");
     assert_eq!(ru["collection_query"], "collection:");
 
-    let caps = Caps::from_params(&json!({"locale": "ru", "links": true, "liked_sections": true, "action_labels": true}));
+    let caps = Caps::from_params(&json!({"locale": "ru", "links": true, "liked_sections": true, "action_labels": true, "item_actions": true}));
     let allow = HostAllowlist::global();
     let own_pl = playlist_item(&json!({"owner_id": 1, "id": 2, "title": "My", "count": 3}), caps, allow, Some(false), Some(1)).unwrap();
     assert!(own_pl.get("liked").is_none());
