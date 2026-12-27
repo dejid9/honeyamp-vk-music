@@ -703,7 +703,7 @@ fn mood_mix_calls_stream_mix_audios_and_falls_back_cleanly() {
     )
     .unwrap();
     assert!(fallback["$call"]["params"]["path"].as_str().unwrap().contains("audio.getRecommendations"));
-    assert_eq!(fallback["$call"]["state"]["mix_diag"], "mix=err:api_100");
+    assert_eq!(fallback["$call"]["state"]["mix_diag"], "mix=err:not_found");
 
     let saved = resume_radio_mix_fallback(
         &fallback["$call"]["state"],
