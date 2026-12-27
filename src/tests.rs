@@ -11,7 +11,7 @@ fn manifest_validates_against_honeyamp_050() {
     let raw = include_bytes!("../plugin.json");
     let manifest = Manifest::parse(raw).expect("plugin.json must validate against honeyamp f6568ee");
     assert_eq!(manifest.id, "dejid9.vk-music");
-    assert_eq!(manifest.version.to_string(), "0.3.6");
+    assert_eq!(manifest.version.to_string(), "0.3.7");
     assert_eq!(manifest.runtime, honeyamp_plugins::manifest::Runtime::Wasm);
     assert!(manifest.account.is_none());
     assert_eq!(manifest.provides["honeyamp.playback"].to_string(), "1.2.0");
@@ -129,8 +129,17 @@ fn resolve_probes_audio_and_reads_url_from_probe_result() {
     let non_seekable = handle(Request {
         method: "resume".into(),
         params: json!({"state": probe["$call"]["state"], "result": {"url": url, "seekable": false}}),
-    });
-    assert!(non_seekable.is_err());
+    })
+    .unwrap();
+    assert_eq!(non_seekable["$call"]["method"], "storage.set");
+    assert_eq!(non_seekable["$call"]["params"]["key"], RESOLVE_DIAG_KEY);
+    assert!(
+        handle(Request {
+            method: "resume".into(),
+            params: json!({"state": non_seekable["$call"]["state"], "result": null}),
+        })
+        .is_err()
+    );
 
     let seq_state = json!({"op": "resolve_done", "caps": {"locale": "ru", "stream_details": true}, "sequential": true, "cookie_keys": ["remixsid"]});
     let seq_out = handle(Request {
@@ -170,6 +179,9 @@ fn artwork_prefers_real_track_cover_in_playlist_and_rejects_placeholders() {
     let caps = Caps::from_params(&json!({"locale": "ru", "stream_details": true, "queue_metadata": true}));
     assert!(is_placeholder_artwork("https://sun9-51.vkuserphoto.ru/images/audio_placeholder.png"));
     assert!(is_placeholder_artwork("https://sun1-56.vkuserphoto.ru/impg/HehctiE1-frKpws7s78wznrtkXgv1gTioSSmAQ/aEqrkJepsII.jpg"));
+    assert!(is_placeholder_artwork("https://sun1-24.vkuserphoto.ru/impg/a14tnqjbgW5oG43dn7ktccQJLKLE1MAovnxOPg/PrmC_td_vtk.jpg"));
+    assert!(is_placeholder_artwork("https://sun1-47.vkuserphoto.ru/impg/Zr6N3RneFx2_RkuI85fMKeFYqKDSA4t-suNG0g/Fz2TOaKX57U.jpg"));
+    assert!(is_placeholder_artwork("https://sun1-22.vkuserphoto.ru/impg/XW2XGG3X0sd0adJPZx_aoIzgMqXBJdOJpNyamg/VfbwZrqkM1I.jpg"));
     assert_eq!(
         extract_artwork(&json!({"thumbs": [{"photo_300": "https://sun9-51.vkuserphoto.ru/images/audio_placeholder.png"}, {"photo_300": "https://sun9-51.vkuserphoto.ru/real.jpg"}]}), allow).as_deref(),
         Some("https://sun9-51.vkuserphoto.ru/real.jpg")

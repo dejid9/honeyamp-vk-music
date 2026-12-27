@@ -26,6 +26,7 @@ const RADIO_FETCH_COUNT: u32 = 25;
 const RADIO_MAX_EMIT: usize = 20;
 const UID_CACHE_KEY: &str = "vk_uid";
 const MY_TRACKS_CACHE_KEY: &str = "my_tracks";
+const RESOLVE_DIAG_KEY: &str = "last_resolve_diag";
 
 type Reply = Result<Value, String>;
 
@@ -223,6 +224,25 @@ fn resume(v: &Value) -> Reply {
 
     match op {
         "emit_reply" => Ok(state["reply"].clone()),
+        "emit_err" => Err(state["error"].as_str().unwrap_or("Error.").to_owned()),
+        "after_resolve_diag" => {
+            let spec = &state["replay_spec"];
+            let mut next = state["next"].clone();
+            next["op"] = json!("resolve_done");
+            next["lang"] = json!(lang_code(lang));
+            next["replay"] = spec.clone();
+            next["refreshed"] = json!(false);
+            replay_api_spec(spec, lang, next)
+        }
+        "check_diag" => {
+            let base = state["message"].as_str().unwrap_or_default();
+            let diag = if v["error"].is_null() { v["result"]["value"].as_str() } else { None };
+            let msg = match diag.filter(|s| !s.is_empty()) {
+                Some(d) => format!("{base}\n[diag: {d}]"),
+                None => base.to_owned(),
+            };
+            Ok(json!({"message": msg}))
+        }
         "after_settings" => after_settings(&state["source_op"], &state["params"], &v["result"]),
         "after_status" => after_status(state, v, lang),
         "after_remove_access" => {
@@ -349,7 +369,21 @@ fn resume(v: &Value) -> Reply {
                     "method": "storage.set",
                     "on_error": true,
                     "params": {"area": "cache", "key": UID_CACHE_KEY, "value": uid},
-                    "state": {"op": "emit_reply", "reply": {"message": msg}}
+                    "state": {
+                        "op": "check_sub_saved",
+                        "message": msg,
+                        "lang": lang_code(lang)
+                    }
+                }
+            }))
+        }
+        "check_sub_saved" => {
+            Ok(json!({
+                "$call": {
+                    "method": "storage.get",
+                    "on_error": true,
+                    "params": {"area": "cache", "key": RESOLVE_DIAG_KEY},
+                    "state": {"op": "check_diag", "message": state["message"], "lang": lang_code(lang)}
                 }
             }))
         }
@@ -1692,49 +1726,143 @@ fn resume_metadata(state: &Value, v: &Value, lang: Lang) -> Reply {
     Ok(Value::Array(out))
 }
 
+fn save_diag_and_err(diag: String, err: String, lang: Lang) -> Reply {
+    Ok(json!({
+        "$call": {
+            "method": "storage.set",
+            "on_error": true,
+            "params": {"area": "cache", "key": RESOLVE_DIAG_KEY, "value": diag},
+            "state": {"op": "emit_err", "error": err, "lang": lang_code(lang)}
+        }
+    }))
+}
+
+fn validate_stream_reply(meta: &Value, url: &str) -> Option<&'static str> {
+    if url.len() > 8192 {
+        return Some("url_len");
+    }
+    let Some((host, path)) = url.strip_prefix("https://").and_then(|s| s.split_once('/')) else {
+        return Some("url_scheme");
+    };
+    if host.is_empty() || path.is_empty() || !path.bytes().all(|c| c.is_ascii_graphic() && !matches!(c, b'\\' | b'#')) {
+        return Some("url_chars");
+    }
+    let valid_line = |s: &str, max: usize| {
+        !s.trim().is_empty()
+            && s.chars().count() <= max
+            && !s.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    };
+    for (k, lim) in [("title", 512), ("artist", 512), ("album", 512)] {
+        if !meta[k].as_str().is_some_and(|s| valid_line(s, lim)) {
+            return Some(match k {
+                "title" => "title",
+                "artist" => "artist",
+                _ => "album",
+            });
+        }
+    }
+    for k in ["album_artist", "genre"] {
+        if let Some(s) = meta[k].as_str()
+            && !valid_line(s, 512)
+        {
+            return Some("extra_text");
+        }
+    }
+    for k in ["artist_id", "album_id"] {
+        if let Some(s) = meta[k].as_str()
+            && (!valid_line(s, 256) || s.contains("://"))
+        {
+            return Some("entity_id");
+        }
+    }
+    if !meta["duration_ms"].as_u64().is_some_and(|d| (1..=u64::from(u32::MAX)).contains(&d)) {
+        return Some("duration_ms");
+    }
+    if !matches!(meta["extension"].as_str(), Some("mp3" | "flac" | "ogg" | "opus" | "wav" | "m4a" | "aac")) {
+        return Some("extension");
+    }
+    None
+}
+
 fn start_resolve(params: &Value, sequential: bool, cookie_keys: Value) -> Reply {
     let caps = Caps::from_params(params);
     let id_str = params["id"].as_str().ok_or("Missing track ID.")?;
     let (tid, forced_seq) = VkTrackId::parse_item_id_with_mode(id_str).ok_or("Invalid VK track ID.")?;
+    let tid_label = format!("{}:{}", tid.owner_id, tid.id);
+    let spec = api_spec("audio.getById", vec![("audios".into(), tid.to_vk_param())]);
     let st = json!({
         "caps": caps_json(caps),
         "sequential": sequential,
         "forced_seq": forced_seq,
+        "tid_label": tid_label,
         "cookie_keys": cookie_keys
     });
-    call_vk_with_retry(api_spec("audio.getById", vec![("audios".into(), tid.to_vk_param())]), "resolve_done", st, caps.lang)
+    // Record only non-secret attempt info (no URL, token, cookie, or access_key).
+    let diag = format!("try={tid_label} seq={sequential}");
+    Ok(json!({
+        "$call": {
+            "method": "storage.set",
+            "on_error": true,
+            "params": {"area": "cache", "key": RESOLVE_DIAG_KEY, "value": diag},
+            "state": {"op": "after_resolve_diag", "replay_spec": spec, "next": st, "lang": lang_code(caps.lang)}
+        }
+    }))
+}
+
+fn save_diag_and_unavailable(diag: String) -> Reply {
+    Ok(json!({
+        "$call": {
+            "method": "storage.set",
+            "on_error": true,
+            "params": {"area": "cache", "key": RESOLVE_DIAG_KEY, "value": diag},
+            "state": {"op": "emit_reply", "reply": {"unavailable": true}}
+        }
+    }))
 }
 
 fn resume_resolve(state: &Value, v: &Value, lang: Lang) -> Reply {
+    let tid_label = state["tid_label"].as_str().unwrap_or("?");
+    let sequential = playback_sequential(state);
     let resp = match unwrap_http_reply(v) {
         Ok(r) => r,
-        Err(e) => return maybe_refresh(e, state, lang),
+        Err(e) => {
+            if e == VkError::AuthExpired && state["refreshed"] != true && state["replay"].is_object() {
+                return maybe_refresh(e, state, lang);
+            }
+            let diag = format!("err_vk={e:?} track={tid_label} seq={sequential}");
+            return save_diag_and_err(diag, e.message(lang), lang);
+        }
     };
     let caps = Caps::from_params(&state["caps"]);
     let allow = HostAllowlist::global();
     let Some(raw) = vk_rows(&resp).first() else {
-        return Ok(json!({"unavailable": true}));
+        return save_diag_and_unavailable(format!("unavailable=empty_rows track={tid_label} seq={sequential}"));
     };
-    if raw["content_restricted"].as_u64().is_some_and(|c| c > 0) {
-        return Ok(json!({"unavailable": true}));
+    if let Some(c) = raw["content_restricted"].as_u64().filter(|c| *c > 0) {
+        return save_diag_and_unavailable(format!("unavailable=restricted:{c} track={tid_label} seq={sequential}"));
     }
     let Some((url, ext)) = resolve_audio_url(raw) else {
-        return Ok(json!({"unavailable": true}));
+        let url_len = raw["url"].as_str().map_or(0, str::len);
+        let url_ext = raw["url"].as_str().and_then(mapping::extension_from_url).unwrap_or("none");
+        let streams = raw["audio_streams"].as_array().map_or(0, Vec::len);
+        return save_diag_and_unavailable(format!(
+            "unavailable=no_mp3 track={tid_label} seq={sequential} url_len={url_len} ext={url_ext} streams={streams}"
+        ));
     };
     let Some(host) = url_host(&url) else {
-        return Ok(json!({"unavailable": true}));
+        return save_diag_and_unavailable(format!("unavailable=no_host track={tid_label} seq={sequential}"));
     };
     if !allow.allows_network(host) {
+        let diag = format!("err_host={host} track={tid_label} seq={sequential}");
         let msg = if lang.is_ru() {
             format!("ВК вернул аудио с хоста {host}, которого нет в списке разрешений plugin.json.")
         } else {
             format!("VK returned audio from unlisted host {host}; add it to plugin.json permissions.")
         };
-        return Err(msg);
+        return save_diag_and_err(diag, msg, lang);
     }
-    let sequential = playback_sequential(state);
     let Some(mut meta) = stream_metadata(raw, caps, allow, None, sequential) else {
-        return Ok(json!({"unavailable": true}));
+        return save_diag_and_unavailable(format!("unavailable=no_meta track={tid_label} seq={sequential}"));
     };
     // Omit `artwork` from `resolve` so honeyamp (`playback.rs:184`) preserves the cover
     // already displayed in the playlist/library row instead of overwriting it with VK's placeholder.
@@ -1742,12 +1870,18 @@ fn resume_resolve(state: &Value, v: &Value, lang: Lang) -> Reply {
         m.remove("artwork");
     }
     meta["extension"] = json!(ext);
+    if let Some(bad_field) = validate_stream_reply(&meta, &url) {
+        let diag = format!("err_valid={bad_field} track={tid_label} host={host} seq={sequential}");
+        return save_diag_and_err(diag, format!("Invalid stream field: {bad_field}."), lang);
+    }
     if !sequential {
         // In Range/ETag mode, verify the CDN node via `http.probe_audio` before promising seeking.
         // Leave the temporary signed URL out of `state`; honeyamp echoes it back in `result.url`.
         let next = json!({
             "op": "resolve_probed",
             "meta": meta,
+            "tid_label": tid_label,
+            "host": host,
             "stream_details": caps.stream_details,
             "lang": lang_code(lang)
         });
@@ -1762,19 +1896,25 @@ fn resume_resolve(state: &Value, v: &Value, lang: Lang) -> Reply {
 }
 
 fn resume_resolve_probed(state: &Value, v: &Value, lang: Lang) -> Reply {
+    let tid_label = state["tid_label"].as_str().unwrap_or("?");
+    let host = state["host"].as_str().unwrap_or("?");
     if let Some(err) = v.get("error").filter(|e| e.is_object()) {
-        return Err(VkError::from_host_error(err).message(lang));
+        let vk_err = VkError::from_host_error(err);
+        let diag = format!("err_probe_call={vk_err:?} track={tid_label} host={host}");
+        return save_diag_and_err(diag, vk_err.message(lang), lang);
     }
     let result = &v["result"];
     let url = result["url"].as_str().ok_or_else(|| VkError::InvalidResponse.message(lang))?;
     let seekable = result["seekable"].as_bool().unwrap_or(false);
     if !seekable {
-        return Err(lang
+        let diag = format!("err_probe_not_seekable track={tid_label} host={host}");
+        let msg = lang
             .text(
                 "Узел CDN ВК не поддерживает перемотку Range/ETag. Переключите «Режим перемотки» на «Последовательный».",
                 "VK CDN node does not support Range/ETag seeking. Switch playback mode to Sequential.",
             )
-            .into());
+            .to_owned();
+        return save_diag_and_err(diag, msg, lang);
     }
     let mut meta = state["meta"].clone();
     meta["url"] = json!(url);

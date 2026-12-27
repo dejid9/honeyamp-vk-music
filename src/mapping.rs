@@ -318,7 +318,13 @@ fn parse_playlist_pair(raw: &str, force_album: bool) -> Option<VkPlaylistId> {
 }
 
 pub fn clean(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ").chars().filter(|c| !c.is_control()).take(512).collect()
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}'))
+        .take(512)
+        .collect()
 }
 
 pub fn url_host(url: &str) -> Option<&str> {
@@ -351,10 +357,13 @@ pub fn is_placeholder_artwork(url: &str) -> bool {
         b"/images/audio",
         b"camera_",
         b"deactivated_",
-        // Confirmed VK colored musical-note fallback cover tokens (375x375 .jpg without /images/).
-        b"Iem7osvEcSmIDHbcpiXy_KsgEDwBQqy_coOjkw",
-        b"5_xwM6gODEUtrNUGlkGF4RlmHu8O6xLQzlXFbw",
-        b"HehctiE1-frKpws7s78wznrtkXgv1gTioSSmAQ",
+        // All 6 confirmed VK colored musical-note fallback cover tokens (without /images/ in URL).
+        b"Iem7osvEcSmIDHbcpiXy_KsgEDwBQqy_coOjkw", // blue
+        b"5_xwM6gODEUtrNUGlkGF4RlmHu8O6xLQzlXFbw", // green
+        b"HehctiE1-frKpws7s78wznrtkXgv1gTioSSmAQ", // purple
+        b"a14tnqjbgW5oG43dn7ktccQJLKLE1MAovnxOPg", // teal/cyan
+        b"Zr6N3RneFx2_RkuI85fMKeFYqKDSA4t-suNG0g", // pink
+        b"XW2XGG3X0sd0adJPZx_aoIzgMqXBJdOJpNyamg", // peach/orange
     ];
     NEEDLES.iter().any(|needle| contains_ci(url, needle))
 }
