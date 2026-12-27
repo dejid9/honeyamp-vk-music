@@ -487,18 +487,55 @@ fn resume(v: &Value) -> Reply {
                     "state": {
                         "op": "check_sub_saved",
                         "message": msg,
+                        "uid": uid,
+                        "cookie_keys": state["cookie_keys"],
                         "lang": lang_code(lang)
                     }
                 }
             }))
         }
         "check_sub_saved" => {
+            let uid = state["uid"].as_i64().unwrap_or(0);
+            let spec = api_spec(
+                "catalog.getAudio",
+                vec![
+                    ("owner_id".into(), uid.to_string()),
+                    ("need_blocks".into(), "1".into()),
+                    ("extended".into(), "1".into()),
+                ],
+            );
+            let next = json!({
+                "message": state["message"],
+                "uid": uid,
+                "cookie_keys": state["cookie_keys"]
+            });
+            call_vk_with_retry(spec, "check_cat_probe", next, lang)
+        }
+        "check_cat_probe" => {
+            let probe = match unwrap_http_reply(v) {
+                Ok(resp) => {
+                    let caps = Caps::from_params(&json!({"locale": lang_code(lang), "links": true}));
+                    let (_, summary) = parse_catalog_sections(
+                        &resp,
+                        false,
+                        caps,
+                        HostAllowlist::global(),
+                        state["uid"].as_i64().unwrap_or(0),
+                        None,
+                        PlaybackMode::Sequential,
+                    );
+                    summary.to_diag_string("probe")
+                }
+                Err(e) => format!("probe=err:{}", diag_err_code(&e)),
+            };
+            let base = state["message"].as_str().unwrap_or_default();
+            let msg = format!("{base}\n[probe: {probe}]");
             Ok(json!({
                 "$call": {
                     "method": "storage.get",
                     "on_error": true,
                     "params": {"area": "cache", "key": RESOLVE_DIAG_KEY},
-                    "state": {"op": "check_diag", "message": state["message"], "lang": lang_code(lang)}
+                    "state": {"op": "check_diag", "message": msg, "lang": lang_code(lang)}
                 }
             }))
         }
@@ -1056,19 +1093,22 @@ fn start_browse(tab: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, 
             if page != 0 {
                 return Err("Invalid cursor.".into());
             }
+            // Start directly with proven endpoints so Home always shows playlists,
+            // albums, recent tracks, Similar-to, Genres, and Moods even when `catalog.getAudio` fails.
             let spec = api_spec(
-                "catalog.getAudio",
+                "audio.getPlaylists",
                 vec![
                     ("owner_id".into(), uid.to_string()),
-                    ("need_blocks".into(), "1".into()),
-                    ("extended".into(), "1".into()),
+                    ("filters".into(), "owned,followed".into()),
+                    ("count".into(), "8".into()),
+                    ("offset".into(), "0".into()),
                 ],
             );
             let st = json!({
                 "uid": uid, "caps": caps_json(caps), "sequential": sequential,
                 "grid_tracks": grid, "my_lib": my_lib, "cookie_keys": cookie_keys
             });
-            call_vk_with_retry(spec, "home_catalog", st, caps.lang)
+            call_vk_with_retry(spec, "home_playlists", st, caps.lang)
         }
         "library-tracks" => {
             let spec = api_spec(
@@ -1102,19 +1142,20 @@ fn start_browse(tab: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, 
         }
         "explore" => {
             if page == 0 {
+                // Start with reliable grouped recommendations (run `check` to probe `catalog.getAudio`).
                 let spec = api_spec(
-                    "catalog.getAudio",
+                    "audio.getRecommendations",
                     vec![
-                        ("url".into(), format!("https://vk.ru/audios{uid}?section=explore")),
-                        ("need_blocks".into(), "1".into()),
-                        ("extended".into(), "1".into()),
+                        ("user_id".into(), uid.to_string()),
+                        ("offset".into(), "0".into()),
+                        ("count".into(), PAGE_SIZE.to_string()),
                     ],
                 );
                 let st = json!({
                     "uid": uid, "caps": caps_json(caps), "sequential": sequential,
                     "grid_tracks": grid, "my_lib": my_lib, "cookie_keys": cookie_keys
                 });
-                return call_vk_with_retry(spec, "explore_catalog", st, caps.lang);
+                return call_vk_with_retry(spec, "explore_fallback", st, caps.lang);
             }
             let spec = api_spec(
                 "audio.getRecommendations",
@@ -1450,15 +1491,18 @@ fn resume_home_playlists(state: &Value, v: &Value, lang: Lang) -> Reply {
     let caps = Caps::from_params(&state["caps"]);
     let uid = state["uid"].as_i64().unwrap_or(0);
     let allow = HostAllowlist::global();
-    let playlists = match unwrap_http_reply(v) {
-        Ok(resp) => vk_rows(&resp)
-            .iter()
-            .filter_map(|x| playlist_item(x, caps, allow, Some(false), Some(uid)))
-            .collect::<Vec<_>>(),
+    let (playlists, pl_err) = match unwrap_http_reply(v) {
+        Ok(resp) => (
+            vk_rows(&resp)
+                .iter()
+                .filter_map(|x| playlist_item(x, caps, allow, Some(false), Some(uid)))
+                .collect::<Vec<_>>(),
+            Value::Null,
+        ),
         Err(VkError::AuthExpired) if state["refreshed"] != true => {
             return maybe_refresh(VkError::AuthExpired, state, lang);
         }
-        Err(_) => Vec::new(),
+        Err(e) => (Vec::new(), json!(diag_err_code(&e))),
     };
     let spec = api_spec(
         "audio.getPlaylists",
@@ -1471,7 +1515,8 @@ fn resume_home_playlists(state: &Value, v: &Value, lang: Lang) -> Reply {
     );
     let next = json!({
         "uid": uid, "caps": state["caps"], "sequential": state["sequential"],
-        "grid_tracks": state["grid_tracks"], "playlists": playlists, "cookie_keys": state["cookie_keys"]
+        "grid_tracks": state["grid_tracks"], "my_lib": state["my_lib"],
+        "playlists": playlists, "pl_err": pl_err, "cookie_keys": state["cookie_keys"]
     });
     call_vk_with_retry(spec, "home_albums", next, lang)
 }
@@ -1480,22 +1525,24 @@ fn resume_home_albums(state: &Value, v: &Value, lang: Lang) -> Reply {
     let caps = Caps::from_params(&state["caps"]);
     let uid = state["uid"].as_i64().unwrap_or(0);
     let allow = HostAllowlist::global();
-    let albums = unwrap_http_reply(v)
-        .ok()
-        .map(|resp| {
+    let (albums, alb_err) = match unwrap_http_reply(v) {
+        Ok(resp) => (
             vk_rows(&resp)
                 .iter()
                 .filter_map(|x| playlist_item(x, caps, allow, Some(true), Some(uid)))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+                .collect::<Vec<_>>(),
+            Value::Null,
+        ),
+        Err(e) => (Vec::new(), json!(diag_err_code(&e))),
+    };
     let spec = api_spec(
         "audio.get",
         vec![("owner_id".into(), uid.to_string()), ("count".into(), "12".into()), ("offset".into(), "0".into())],
     );
     let next = json!({
         "uid": uid, "caps": state["caps"], "sequential": state["sequential"],
-        "playlists": state["playlists"], "albums": albums, "cookie_keys": state["cookie_keys"]
+        "my_lib": state["my_lib"], "playlists": state["playlists"], "albums": albums,
+        "pl_err": state["pl_err"], "alb_err": alb_err, "cookie_keys": state["cookie_keys"]
     });
     call_vk_with_retry(spec, "home_tracks", next, lang)
 }
@@ -1504,14 +1551,23 @@ fn resume_home_tracks(state: &Value, v: &Value, lang: Lang) -> Reply {
     let caps = Caps::from_params(&state["caps"]);
     let allow = HostAllowlist::global();
     let mode = playback_mode(state);
-    let rows = unwrap_http_reply(v).ok();
-    let raw_rows = rows.as_ref().map(vk_rows).unwrap_or_default();
+    let (raw_rows, trk_err) = match unwrap_http_reply(v) {
+        Ok(resp) => (vk_rows(&resp).to_vec(), None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
     let tracks: Vec<Value> = raw_rows
         .iter()
         .filter_map(|x| track_item_mode(x, caps, allow, Some(true), None, None, mode))
         .collect();
     let playlists = state["playlists"].as_array().cloned().unwrap_or_default();
     let albums = state["albums"].as_array().cloned().unwrap_or_default();
+    if playlists.is_empty() && albums.is_empty() && tracks.is_empty()
+        && let Some(err) = trk_err
+        && state["pl_err"].is_string()
+        && state["alb_err"].is_string()
+    {
+        return Err(err.message(lang));
+    }
     if let Some(seed_raw) = raw_rows.first()
         && let Some(tid) = mapping::track_id_from_value(seed_raw)
     {

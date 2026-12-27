@@ -11,7 +11,7 @@ fn manifest_validates_against_honeyamp_050() {
     let raw = include_bytes!("../plugin.json");
     let manifest = Manifest::parse(raw).expect("plugin.json must validate against honeyamp d536f37");
     assert_eq!(manifest.id, "dejid9.vk-music");
-    assert_eq!(manifest.version.to_string(), "0.4.1");
+    assert_eq!(manifest.version.to_string(), "0.4.2");
     assert_eq!(manifest.runtime, honeyamp_plugins::manifest::Runtime::Wasm);
     assert!(manifest.account.is_none());
     assert_eq!(manifest.provides["honeyamp.playback"].to_string(), "1.2.0");
@@ -746,7 +746,8 @@ fn mood_mix_calls_stream_mix_audios_and_falls_back_cleanly() {
 #[test]
 fn catalog_home_response_too_large_triggers_fallback_and_saves_diag() {
     let call = start_browse("home", 334765553, 0, Caps::from_params(&json!({"locale": "ru", "links": true})), PlaybackMode::Sequential, TrackLayout::Rows, Value::Null, json!(["remixsid"])).unwrap();
-    assert!(call["$call"]["params"]["path"].as_str().unwrap().contains("catalog.getAudio"));
+    // v0.4.2 loads proven Home playlists directly instead of blocking on catalog.getAudio.
+    assert!(call["$call"]["params"]["path"].as_str().unwrap().contains("audio.getPlaylists"));
     let diag_step = resume_home_catalog(
         &call["$call"]["state"],
         &json!({"error": {"code": "response_too_large"}}),
@@ -761,6 +762,14 @@ fn catalog_home_response_too_large_triggers_fallback_and_saves_diag() {
     })
     .unwrap();
     assert!(fb["$call"]["params"]["path"].as_str().unwrap().contains("audio.getPlaylists"));
+
+    // Safe `host_error` classification keeps static reason without leaking raw messages.
+    let host_err = VkError::from_host_error(&json!({"code": "host_error", "message": "failed to read HTTPS response"}));
+    assert_eq!(host_err, VkError::NetworkCode("host_error:read_fail".into()));
+    let https_err = VkError::from_host_error(&json!({"code": "host_error", "message": "HTTPS request failed"}));
+    assert_eq!(https_err, VkError::NetworkCode("host_error:https_fail".into()));
+    let unknown_err = VkError::from_host_error(&json!({"code": "host_error", "message": "secret_value_should_not_leak"}));
+    assert_eq!(unknown_err, VkError::NetworkCode("host_error".into()));
 }
 
 #[test]

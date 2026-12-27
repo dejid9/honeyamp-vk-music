@@ -37,7 +37,20 @@ impl VkError {
             Some("network_disabled") => Self::NetworkDisabled,
             Some("credential_store_unavailable") => Self::CredentialStoreUnavailable,
             Some("quota_exceeded") => Self::QuotaExceeded,
-            Some(code) if !code.is_empty() && code.len() <= 48 && code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') => {
+            Some("host_error") => {
+                let tag = match error["message"].as_str().unwrap_or_default() {
+                    "HTTPS request failed" => "host_error:https_fail",
+                    "failed to read HTTPS response" => "host_error:read_fail",
+                    "invalid HTTPS request" => "host_error:bad_req",
+                    "expected a UTF-8 response" => "host_error:bad_utf8",
+                    "plugin call budget exceeded" => "host_error:budget",
+                    m if m.starts_with("HTTP status 3") => "host_error:http_3xx",
+                    m if m.starts_with("HTTP status ") => "host_error:http_other",
+                    _ => "host_error",
+                };
+                Self::NetworkCode(tag.to_owned())
+            }
+            Some(code) if !code.is_empty() && code.len() <= 48 && code.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':')) => {
                 Self::NetworkCode(code.to_owned())
             }
             _ => Self::Network,
