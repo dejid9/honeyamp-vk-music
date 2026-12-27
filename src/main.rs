@@ -2064,7 +2064,7 @@ fn pl_meta_cache_upsert(cache_val: &Value, key: &str, entry: Value) -> Value {
     Value::Array(list)
 }
 
-fn sanitize_pl_meta_for_cache(meta: &Value, allow: HostAllowlist) -> Option<Value> {
+fn sanitize_pl_meta_for_cache(meta: &Value, allow: &HostAllowlist) -> Option<Value> {
     let pl_obj = if meta["playlist"].is_object() {
         &meta["playlist"]
     } else if meta["id"].is_number() {
