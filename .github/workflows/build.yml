@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: archhaze24/honeyamp
-          ref: f6568ee417a4787aa4722750c8349104e5bdee8e
+          ref: aae3cd0335da1ddcff9adfdfa566d9807495b4d3
           path: honeyamp
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -34,11 +34,11 @@ jobs:
       - name: Build Wasm module
         run: cargo build --release --target wasm32-unknown-unknown --bin vk-music
       - name: Pack .hamp with honeyamp-plugins pack
-        run: cargo run --locked --manifest-path honeyamp/Cargo.toml -p honeyamp-plugins --example pack -- plugin.json target/wasm32-unknown-unknown/release/vk-music.wasm dejid9.vk-music-0.3.8.hamp
+        run: cargo run --locked --manifest-path honeyamp/Cargo.toml -p honeyamp-plugins --example pack -- plugin.json target/wasm32-unknown-unknown/release/vk-music.wasm dejid9.vk-music-0.3.9.hamp
       - uses: actions/upload-artifact@v7
         with:
-          name: vk-music-wasm-0.3.8
+          name: vk-music-wasm-0.3.9
           path: |
-            dejid9.vk-music-0.3.8.hamp
+            dejid9.vk-music-0.3.9.hamp
             target/wasm32-unknown-unknown/release/vk-music.wasm
           if-no-files-found: error

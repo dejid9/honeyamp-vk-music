@@ -1,6 +1,6 @@
 [package]
 name = "honeyamp-vk-music"
-version = "0.3.8"
+version = "0.3.9"
 edition = "2024"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/dejid9/honeyamp-vk-music"
@@ -11,9 +11,9 @@ name = "vk-music"
 path = "src/main.rs"
 
 [dependencies]
-honeyamp-plugin-sdk = { git = "https://github.com/archhaze24/honeyamp", rev = "f6568ee417a4787aa4722750c8349104e5bdee8e" }
+honeyamp-plugin-sdk = { git = "https://github.com/archhaze24/honeyamp", rev = "aae3cd0335da1ddcff9adfdfa566d9807495b4d3" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [dev-dependencies]
-honeyamp-plugins = { git = "https://github.com/archhaze24/honeyamp", rev = "f6568ee417a4787aa4722750c8349104e5bdee8e" }
+honeyamp-plugins = { git = "https://github.com/archhaze24/honeyamp", rev = "aae3cd0335da1ddcff9adfdfa566d9807495b4d3" }

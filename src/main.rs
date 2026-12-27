@@ -233,8 +233,51 @@ fn playback_mode(state: &Value) -> PlaybackMode {
     PlaybackMode::from_state(state)
 }
 
-fn grid_tracks(state: &Value) -> bool {
-    state["grid_tracks"] == true
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrackLayout {
+    Rows,
+    Columns,
+    Grid,
+}
+
+impl TrackLayout {
+    fn from_setting(val: &Value) -> Self {
+        match val.as_str() {
+            Some("grid") => Self::Grid,
+            Some("columns") => Self::Columns,
+            _ => Self::Rows,
+        }
+    }
+
+    fn from_value(val: &Value) -> Self {
+        match val {
+            Value::Bool(true) => Self::Grid,
+            Value::String(s) if s == "columns" => Self::Columns,
+            _ => Self::Rows,
+        }
+    }
+
+    fn to_state_value(self) -> Value {
+        match self {
+            Self::Rows => json!(false),
+            Self::Columns => json!("columns"),
+            Self::Grid => json!(true),
+        }
+    }
+}
+
+fn apply_track_layout(reply: &mut Value, layout: TrackLayout, caps: Caps, allow_columns: bool) {
+    match layout {
+        TrackLayout::Grid => reply["layout"] = json!("grid"),
+        TrackLayout::Columns if allow_columns && caps.track_columns => {
+            reply["track_columns"] = json!(true);
+        }
+        _ => (),
+    }
+}
+
+fn grid_tracks(state: &Value) -> TrackLayout {
+    TrackLayout::from_value(&state["grid_tracks"])
 }
 
 fn track_item_mode(
@@ -529,13 +572,13 @@ fn after_settings(source_op: &Value, params: &Value, settings: &Value) -> Reply 
         return Ok(describe(params, settings));
     }
     let mode = PlaybackMode::from_setting(&settings["playback-mode"]);
-    let grid = settings["playlist-layout"].as_str() == Some("grid");
+    let grid = TrackLayout::from_setting(&settings["playlist-layout"]);
     let next = json!({
         "op": "after_status",
         "source_op": op,
         "params": params,
         "sequential": mode.to_state_value(),
-        "grid_tracks": grid,
+        "grid_tracks": grid.to_state_value(),
         "lang": lang_code(caps.lang)
     });
     Ok(secrets_status_call(next))
@@ -882,8 +925,9 @@ pub fn build_home_page(caps: Caps, playlists: Vec<Value>, albums: Vec<Value>, re
 }
 
 #[allow(clippy::too_many_arguments)]
-fn start_browse(tab: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, grid: bool, my_lib: Value, cookie_keys: Value) -> Reply {
+fn start_browse(tab: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, grid: TrackLayout, my_lib: Value, cookie_keys: Value) -> Reply {
     let sequential = mode.to_state_value();
+    let grid = grid.to_state_value();
     match tab {
         "home" => {
             if page != 0 {
@@ -965,7 +1009,8 @@ fn caps_json(caps: Caps) -> Value {
         "queue_metadata": caps.queue_metadata,
         "release_metadata": caps.release_metadata,
         "download_metadata": caps.download_metadata,
-        "known_liked": caps.known_liked
+        "known_liked": caps.known_liked,
+        "track_columns": caps.track_columns
     })
 }
 
@@ -1063,9 +1108,7 @@ fn resume_tracks_page(state: &Value, v: &Value, lang: Lang) -> Reply {
         .collect();
     let more = !rows.is_empty() && u64::from(page.saturating_add(1).saturating_mul(PAGE_SIZE)) < total;
     let mut reply = json!({"items": items, "next_cursor": more.then(|| (page + 1).to_string())});
-    if grid_tracks(state) {
-        reply["layout"] = json!("grid");
-    }
+    apply_track_layout(&mut reply, grid_tracks(state), caps, true);
     if all_liked && caps.liked_collection {
         reply["liked_collection"] = json!(true);
     }
@@ -1128,9 +1171,7 @@ fn resume_recs_page(state: &Value, v: &Value, lang: Lang) -> Reply {
         .collect();
     let more = rows.len() >= PAGE_SIZE as usize;
     let mut reply = json!({"items": items, "next_cursor": more.then(|| (page + 1).to_string())});
-    if grid_tracks(state) {
-        reply["layout"] = json!("grid");
-    }
+    apply_track_layout(&mut reply, grid_tracks(state), caps, true);
     if caps.action_labels {
         reply["action_labels"] = locale::action_labels(caps.lang);
     }
@@ -1138,7 +1179,7 @@ fn resume_recs_page(state: &Value, v: &Value, lang: Lang) -> Reply {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn start_detail(id: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, grid: bool, my_lib: Value, cookie_keys: Value) -> Reply {
+fn start_detail(id: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, grid: TrackLayout, my_lib: Value, cookie_keys: Value) -> Reply {
     let sequential = mode.to_state_value();
     if let Some(tab) = id.strip_prefix("tab:") {
         return start_browse(tab, uid, page, caps, mode, grid, my_lib, cookie_keys);
@@ -1147,6 +1188,7 @@ fn start_detail(id: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, g
         let (kind, term) = rest.split_once(':').ok_or("Invalid search link.")?;
         return start_search_kind(kind, term, uid, page, caps, mode, grid, my_lib, cookie_keys);
     }
+    let grid = grid.to_state_value();
     if let Some(artist_id) = id.strip_prefix("songs:").filter(|s| valid_artist_id(s)) {
         let spec = api_spec(
             "audio.getAudiosByArtist",
@@ -1320,9 +1362,7 @@ pub fn format_playlist_reply(state: &Value, tracks_resp: &Value, meta: Option<&V
         .collect();
     let more = !rows.is_empty() && u64::from(page.saturating_add(1).saturating_mul(PAGE_SIZE)) < total;
     let mut reply = json!({"items": items, "next_cursor": more.then(|| (page + 1).to_string())});
-    if grid_tracks(state) {
-        reply["layout"] = json!("grid");
-    }
+    apply_track_layout(&mut reply, grid_tracks(state), caps, !is_album);
     if page == 0
         && caps.links
         && let Some(obj) = pl_obj
@@ -1487,7 +1527,7 @@ fn resume_track_similar(state: &Value, v: &Value, _lang: Lang) -> Reply {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn start_search(query: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, grid: bool, my_lib: Value, cookie_keys: Value) -> Reply {
+fn start_search(query: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, grid: TrackLayout, my_lib: Value, cookie_keys: Value) -> Reply {
     let sequential = mode.to_state_value();
     if query.is_empty() || query.chars().count() > 512 || query.chars().any(char::is_control) {
         return Ok(json!({"items": [], "next_cursor": null}));
@@ -1659,7 +1699,7 @@ fn finish_mixed(groups: &Value, query: &str, caps: Caps) -> Value {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn start_search_kind(kind: &str, term: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, grid: bool, my_lib: Value, cookie_keys: Value) -> Reply {
+fn start_search_kind(kind: &str, term: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, grid: TrackLayout, my_lib: Value, cookie_keys: Value) -> Reply {
     let sequential = mode.to_state_value();
     if term.is_empty() {
         let mut reply = json!({"items": [], "next_cursor": null});
@@ -1670,10 +1710,10 @@ fn start_search_kind(kind: &str, term: &str, uid: i64, page: u32, caps: Caps, mo
         return Ok(reply);
     }
     let (method, is_grid) = match kind {
-        "track" | "lyrics" => ("audio.search", grid),
-        "album" => ("audio.searchAlbums", true),
-        "artist" => ("audio.searchArtists", true),
-        "playlist" => ("audio.searchPlaylists", true),
+        "track" | "lyrics" => ("audio.search", grid.to_state_value()),
+        "album" => ("audio.searchAlbums", json!(true)),
+        "artist" => ("audio.searchArtists", json!(true)),
+        "playlist" => ("audio.searchPlaylists", json!(true)),
         _ => return Err("Unknown search category.".into()),
     };
     let mut params = vec![
@@ -1718,9 +1758,7 @@ fn resume_search_kind(state: &Value, v: &Value, lang: Lang) -> Reply {
         .collect();
     let more = !rows.is_empty() && u64::from(page.saturating_add(1).saturating_mul(PAGE_SIZE)) < total;
     let mut reply = json!({"items": items, "next_cursor": more.then(|| (page + 1).to_string())});
-    if state["grid"] == true {
-        reply["layout"] = json!("grid");
-    }
+    apply_track_layout(&mut reply, TrackLayout::from_value(&state["grid"]), caps, matches!(kind, "track" | "lyrics"));
     if caps.categories {
         reply["categories"] = locale::categories(caps.lang);
         reply["selected_category"] = json!(format!("{kind}:"));
@@ -1755,7 +1793,7 @@ fn resume_metadata(state: &Value, v: &Value, lang: Lang) -> Reply {
     let caps = Caps::from_params(&state["caps"]);
     let allow = HostAllowlist::global();
     let mode = playback_mode(state);
-    let rows = resp.as_array().map(Vec::as_slice).unwrap_or_default();
+    let rows = vk_rows(&resp);
     let liked = caps.known_liked.then_some(true);
     let ids = state["ids"].as_array().map(Vec::as_slice).unwrap_or_default();
     let mut out = Vec::with_capacity(ids.len());

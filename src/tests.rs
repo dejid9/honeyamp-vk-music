@@ -9,9 +9,9 @@ use honeyamp_plugins::Manifest;
 #[test]
 fn manifest_validates_against_honeyamp_050() {
     let raw = include_bytes!("../plugin.json");
-    let manifest = Manifest::parse(raw).expect("plugin.json must validate against honeyamp f6568ee");
+    let manifest = Manifest::parse(raw).expect("plugin.json must validate against honeyamp aae3cd0");
     assert_eq!(manifest.id, "dejid9.vk-music");
-    assert_eq!(manifest.version.to_string(), "0.3.8");
+    assert_eq!(manifest.version.to_string(), "0.3.9");
     assert_eq!(manifest.runtime, honeyamp_plugins::manifest::Runtime::Wasm);
     assert!(manifest.account.is_none());
     assert_eq!(manifest.provides["honeyamp.playback"].to_string(), "1.2.0");
@@ -239,6 +239,164 @@ fn artwork_prefers_real_track_cover_in_playlist_and_rejects_placeholders() {
     })
     .unwrap();
     assert_eq!(p2_reply["$call"]["state"]["op"], "pl_meta");
+}
+
+#[test]
+fn resolve_uses_an_allowed_direct_mp3_before_a_guess_or_an_unlisted_host() {
+    let primary = "https://psv4.vkuseraudio.ru/primary.mp3";
+    let backup = "https://cs1-7v4.vkuseraudio.net/backup.mp3?item=2";
+    let mut track = json!({
+        "url": primary,
+        "audio_streams": [
+            {"type": "mp3", "url": "https://outside.example/other.mp3"},
+            {"type": "mp3", "url": backup}
+        ]
+    });
+    assert_eq!(resolve_audio_url(&track).unwrap().0, primary);
+    for url in [
+        "https://outside.example/primary.mp3",
+        "https://psv4.vkuseraudio.ru:81/a.mp3",
+        "https://psv4.vkuseraudio.ru/v1/test/index.m3u8",
+        "https://psv4.vkuseraudio.ru/invalid track.mp3",
+    ] {
+        track["url"] = json!(url);
+        assert_eq!(resolve_audio_url(&track).unwrap().0, backup, "{url}");
+    }
+    track["url"] = json!("https://outside.example/primary.mp3");
+    track["audio_streams"] = json!([]);
+    let state = json!({"op":"resolve_done","caps":{},"sequential":true,"tid_label":"1:1"});
+    let reply = json!({"response":[track]}).to_string();
+    let diag_call = resume_resolve(
+        &state,
+        &json!({"result":{"status":200,"text":reply}}),
+        Lang::En,
+    )
+    .unwrap();
+    assert_eq!(diag_call["$call"]["method"], "storage.set");
+    assert_eq!(diag_call["$call"]["params"]["key"], RESOLVE_DIAG_KEY);
+    assert!(
+        handle(Request {
+            method: "resume".into(),
+            params: json!({"state": diag_call["$call"]["state"], "result": null}),
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn nested_album_photos_fill_missing_art_without_replacing_a_real_track_cover() {
+    let allow = HostAllowlist::global();
+    let cover = "https://sun9-51.userapi.com/record.jpg";
+    for album in [
+        json!({"photo":{"photo_300":cover}}),
+        json!({"thumb":[{"width":600,"url":cover}]}),
+        json!({"thumbs":[{"photo_300":"https://outside.example/other.jpg"},{"photo_300":cover}]}),
+    ] {
+        let mut row = json!({
+            "thumb":{"width":375,"height":375,"main_color":"#abcdef","photo_300":"https://sun9-51.userapi.com/note.jpg"},
+            "album":album
+        });
+        assert_eq!(extract_artwork(&row, allow).as_deref(), Some(cover));
+        let own = "https://sun9-51.userapi.com/track.jpg";
+        row["photo"] = json!({"photo_300":own});
+        assert_eq!(extract_artwork(&row, allow).as_deref(), Some(own));
+    }
+}
+
+#[test]
+fn metadata_accepts_both_get_by_id_shapes_and_preserves_input_order_and_holes() {
+    let state = json!({"ids":["track:42:2","track:42:9","track:42:1","track:42:2"],"caps":{"stream_details":true}});
+    let rows = json!([
+        {"owner_id":42,"id":1,"title":"First","duration":12},
+        {"owner_id":42,"id":2,"title":"Second","duration":23}
+    ]);
+    for response in [rows.clone(), json!({"items":rows})] {
+        let result = json!({"status":200,"text":json!({"response":response}).to_string()});
+        let items = resume_metadata(&state, &json!({"result":result}), Lang::En).unwrap();
+        assert_eq!(items[0]["stream"]["title"], "Second");
+        assert!(items[1].is_null());
+        assert_eq!(items[2]["stream"]["title"], "First");
+        assert_eq!(items[0], items[3]);
+    }
+}
+
+#[test]
+fn radio_resolution_keeps_the_mode_already_in_the_queue() {
+    for (id, sequential) in [("track:42:1.s", true), ("track:42:1.r", false)] {
+        let mode = if sequential { PlaybackMode::Seekable } else { PlaybackMode::Sequential };
+        let call = start_resolve(&json!({"id":id}), mode, json!([])).unwrap();
+        let after = handle(Request {
+            method: "resume".into(),
+            params: json!({"state": call["$call"]["state"], "result": null}),
+        })
+        .unwrap();
+        let state = &after["$call"]["state"];
+        let row = json!({"id":1,"owner_id":42,"title":"First","duration":13,"url":"https://psv4.vkuseraudio.ru/a.mp3"});
+        let result = json!({"status":200,"text":json!({"response":[row]}).to_string()});
+        let playback = resume_resolve(state, &json!({"result":result}), Lang::En).unwrap();
+        if sequential {
+            assert_eq!(playback["stream"]["sequential"], true);
+        } else {
+            assert_eq!(playback["$call"]["method"], "http.probe_audio");
+        }
+    }
+}
+
+#[test]
+fn playlist_context_keeps_the_recording_album_for_queue_restores_and_supports_track_columns() {
+    let caps = Caps::from_params(&json!({
+        "queue_metadata":true, "item_actions":true, "stream_details":true, "release_metadata":true, "track_columns":true
+    }));
+    let track = json!({
+        "owner_id":42, "id":12, "title":"First", "duration":90, "is_licensed":true,
+        "album":{"id":1, "owner_id":42, "title":"Record"}
+    });
+    let playlist = AlbumOverride {
+        id: "playlist:42:2",
+        title: "Mixed list",
+        artwork: Some("https://sun9-51.userapi.com/mix.jpg"),
+        year: Some(2026),
+        artist: None,
+        is_album: false,
+    };
+    let row = track_item(&track, caps, HostAllowlist::global(), None, None, Some(playlist), true).unwrap();
+    assert_eq!(row["album_id"], "album:42:1");
+    assert_eq!(row["queue_metadata"]["album_id"], row["album_id"]);
+    assert_eq!(row["queue_metadata"]["album"], "Record");
+    assert!(row["queue_metadata"]["year"].is_null());
+    assert_eq!(row["artwork"], playlist.artwork.unwrap());
+    let release = AlbumOverride {
+        id: "album:42:2",
+        title: "Deluxe",
+        is_album: true,
+        ..playlist
+    };
+    let row = track_item(&track, caps, HostAllowlist::global(), None, None, Some(release), true).unwrap();
+    assert_eq!(row["album_id"], "album:42:2");
+    assert_eq!(row["queue_metadata"]["album_id"], row["album_id"]);
+    assert_eq!(row["queue_metadata"]["album"], "Deluxe");
+    assert_eq!(row["queue_metadata"]["year"], 2026);
+
+    let pl_state = json!({
+        "uid": 42, "page": 0, "pl_id": "playlist:42:2", "is_album": false,
+        "caps": {"locale": "ru", "track_columns": true}, "sequential": true, "grid_tracks": "columns"
+    });
+    let pl_reply = format_playlist_reply(&pl_state, &json!({"count": 1, "items": [track]}), None);
+    assert_eq!(pl_reply["track_columns"], true);
+
+    let alb_state = json!({
+        "uid": 42, "page": 0, "pl_id": "album:42:2", "is_album": true,
+        "caps": {"locale": "ru", "track_columns": true}, "sequential": true, "grid_tracks": "columns"
+    });
+    let alb_reply = format_playlist_reply(&alb_state, &json!({"count": 1, "items": [track]}), None);
+    assert!(alb_reply.get("track_columns").is_none());
+
+    let old_host_state = json!({
+        "uid": 42, "page": 0, "pl_id": "playlist:42:2", "is_album": false,
+        "caps": {"locale": "ru"}, "sequential": true, "grid_tracks": "columns"
+    });
+    let old_reply = format_playlist_reply(&old_host_state, &json!({"count": 1, "items": [track]}), None);
+    assert!(old_reply.get("track_columns").is_none());
 }
 
 #[test]
