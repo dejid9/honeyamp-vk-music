@@ -9,9 +9,9 @@ use honeyamp_plugins::Manifest;
 #[test]
 fn manifest_validates_against_honeyamp_050() {
     let raw = include_bytes!("../plugin.json");
-    let manifest = Manifest::parse(raw).expect("plugin.json must validate against honeyamp fa63e63");
+    let manifest = Manifest::parse(raw).expect("plugin.json must validate against honeyamp f6568ee");
     assert_eq!(manifest.id, "dejid9.vk-music");
-    assert_eq!(manifest.version.to_string(), "0.3.5");
+    assert_eq!(manifest.version.to_string(), "0.3.6");
     assert_eq!(manifest.runtime, honeyamp_plugins::manifest::Runtime::Wasm);
     assert!(manifest.account.is_none());
     assert_eq!(manifest.provides["honeyamp.playback"].to_string(), "1.2.0");
@@ -71,7 +71,8 @@ fn secrets_status_drives_dynamic_optional_cookies_and_refresh() {
         params: json!({"state": status["$call"]["state"], "result": {"signed_in": false, "keys": []}}),
     })
     .unwrap_err();
-    assert!(err.contains("Войдите") || err.contains("Sign in"));
+    assert_eq!(err, "Sign in to this music service.");
+    assert_eq!(VkError::AuthExpired.message(Lang::Ru), "Sign in to this music service.");
 
     // Only cookies reported by `secrets.status` are sent on exchange (no missing optional `p`/`l`/`remixnsid`).
     let ex = handle(Request {

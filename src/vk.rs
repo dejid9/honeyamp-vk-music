@@ -46,9 +46,7 @@ impl VkError {
 
     pub fn message(self, lang: Lang) -> String {
         match self {
-            Self::NotSignedIn => lang
-                .text("Войдите в ВК Музыку.", "Sign in to VK Music.")
-                .into(),
+            Self::NotSignedIn | Self::AuthExpired => "Sign in to this music service.".into(),
             Self::NetworkDisabled => lang
                 .text(
                     "Включите доступ к сети в настройках honeyamp для работы ВК Музыки.",
@@ -65,12 +63,6 @@ impl VkError {
                 .text(
                     "Сохранённая сессия слишком велика. Выйдите из аккаунта и проверьте значения.",
                     "The saved session is too large. Sign out and check the values.",
-                )
-                .into(),
-            Self::AuthExpired => lang
-                .text(
-                    "Сессия ВК истекла или куки недействительны. Выполните вход заново.",
-                    "VK session expired or cookies are invalid. Sign in again.",
                 )
                 .into(),
             Self::RateLimited(Some(secs)) => {
