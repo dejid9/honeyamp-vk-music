@@ -573,6 +573,8 @@ fn resume(v: &Value) -> Reply {
         "explore_catalog" => resume_explore_catalog(state, v, lang),
         "explore_fallback" => resume_explore_fallback(state, v, lang),
         "catalog_block" => resume_catalog_block(state, v, lang),
+        "mood_tracks_done" => resume_mood_tracks(state, v, lang),
+        "mood_tracks_fallback" => resume_mood_tracks_fallback(state, v, lang),
         "tracks_page" => resume_tracks_page(state, v, lang),
         "playlists_page" => resume_playlists_page(state, v, lang),
         "recs_page" => resume_recs_page(state, v, lang),
@@ -752,7 +754,8 @@ fn dispatch_with_uid(state: &Value) -> Reply {
     let source_op = state["source_op"].as_str().unwrap_or_default();
     let params = &state["params"];
     let id = params["id"].as_str().unwrap_or_default();
-    let skip_cache = (source_op == "detail" && matches!(id, "list:genres" | "list:moods"))
+    let skip_cache = (source_op == "detail"
+        && (matches!(id, "list:genres" | "list:moods") || id.starts_with("genre:")))
         || (source_op == "detail" && id.starts_with("records:"));
     let needs_cache = !skip_cache
         && (matches!(source_op, "detail" | "search")
@@ -973,14 +976,14 @@ pub fn build_home_fallback_page(
     }
     sections.push(ParsedSection {
         title: caps.lang.text("Жанры", "Genres").to_owned(),
-        layout: Layout::Grid,
-        items: build_genre_tiles(caps, 8),
+        layout: Layout::Rows,
+        items: build_genre_tiles(caps, 6),
         link: Some("list:genres".to_owned()),
     });
     sections.push(ParsedSection {
         title: caps.lang.text("Настроения и занятия", "Moods & activities").to_owned(),
-        layout: Layout::Grid,
-        items: build_mood_tiles(caps, 8),
+        layout: Layout::Rows,
+        items: build_mood_tiles(caps, 5, false),
         link: Some("list:moods".to_owned()),
     });
     if !albums.is_empty() {
@@ -1171,16 +1174,16 @@ fn resume_home_catalog(state: &Value, v: &Value, lang: Lang) -> Reply {
     if !summary.has_genres && sections.len() < MAX_PAGE_SECTIONS {
         sections.push(ParsedSection {
             title: caps.lang.text("Жанры", "Genres").to_owned(),
-            layout: Layout::Grid,
-            items: build_genre_tiles(caps, 8),
+            layout: Layout::Rows,
+            items: build_genre_tiles(caps, 6),
             link: Some("list:genres".to_owned()),
         });
     }
     if !summary.has_moods && sections.len() < MAX_PAGE_SECTIONS {
         sections.push(ParsedSection {
             title: caps.lang.text("Настроения и занятия", "Moods & activities").to_owned(),
-            layout: Layout::Grid,
-            items: build_mood_tiles(caps, 8),
+            layout: Layout::Rows,
+            items: build_mood_tiles(caps, 5, false),
             link: Some("list:moods".to_owned()),
         });
     }
@@ -1227,16 +1230,16 @@ fn resume_explore_catalog(state: &Value, v: &Value, lang: Lang) -> Reply {
     if !summary.has_genres && sections.len() < MAX_PAGE_SECTIONS {
         sections.push(ParsedSection {
             title: caps.lang.text("Жанры", "Genres").to_owned(),
-            layout: Layout::Grid,
-            items: build_genre_tiles(caps, 8),
+            layout: Layout::Rows,
+            items: build_genre_tiles(caps, 6),
             link: Some("list:genres".to_owned()),
         });
     }
     if !summary.has_moods && sections.len() < MAX_PAGE_SECTIONS {
         sections.push(ParsedSection {
             title: caps.lang.text("Настроения и занятия", "Moods & activities").to_owned(),
-            layout: Layout::Grid,
-            items: build_mood_tiles(caps, 8),
+            layout: Layout::Rows,
+            items: build_mood_tiles(caps, 5, false),
             link: Some("list:moods".to_owned()),
         });
     }
@@ -1251,6 +1254,65 @@ fn start_explore_classic_fallback(state: &Value, lang: Lang) -> Reply {
         vec![("user_id".into(), uid.to_string()), ("offset".into(), "0".into()), ("count".into(), PAGE_SIZE.to_string())],
     );
     call_vk_with_retry(spec, "explore_fallback", state.clone(), lang)
+}
+
+fn resume_mood_tracks(state: &Value, v: &Value, lang: Lang) -> Reply {
+    let resp = match unwrap_http_reply(v) {
+        Ok(r) => r,
+        Err(VkError::AuthExpired) if state["refreshed"] != true => {
+            return maybe_refresh(VkError::AuthExpired, state, lang);
+        }
+        Err(e) => {
+            let mut next = state.clone();
+            next["mix_diag"] = json!(format!("mood_page=err:{}", diag_err_code(&e)));
+            let spec = api_spec(
+                "audio.getRecommendations",
+                vec![("offset".into(), "0".into()), ("count".into(), PAGE_SIZE.to_string())],
+            );
+            return call_vk_with_retry(spec, "mood_tracks_fallback", next, lang);
+        }
+    };
+    let rows = vk_rows(&resp);
+    if rows.is_empty() {
+        let mut next = state.clone();
+        next["mix_diag"] = json!("mood_page=empty");
+        let spec = api_spec(
+            "audio.getRecommendations",
+            vec![("offset".into(), "0".into()), ("count".into(), PAGE_SIZE.to_string())],
+        );
+        return call_vk_with_retry(spec, "mood_tracks_fallback", next, lang);
+    }
+    Ok(format_mood_tracks_reply(state, rows))
+}
+
+fn resume_mood_tracks_fallback(state: &Value, v: &Value, lang: Lang) -> Reply {
+    let resp = match unwrap_http_reply(v) {
+        Ok(r) => r,
+        Err(e) => return Err(e.message(lang)),
+    };
+    let reply = format_mood_tracks_reply(state, vk_rows(&resp));
+    if let Some(diag) = state["mix_diag"].as_str() {
+        return save_cat_diag_then(diag.to_owned(), "after_cat_diag_reply", json!({"reply": reply}), lang);
+    }
+    Ok(reply)
+}
+
+fn format_mood_tracks_reply(state: &Value, rows: &[Value]) -> Value {
+    let caps = Caps::from_params(&state["caps"]);
+    let allow = HostAllowlist::global();
+    let mode = playback_mode(state);
+    let lib = lib_from_state(state);
+    let items: Vec<Value> = rows
+        .iter()
+        .filter_map(|x| track_item_mode(x, caps, allow, membership(x, lib.as_ref()), None, None, mode))
+        .collect();
+    let mut reply = json!({"items": items, "next_cursor": null});
+    apply_track_layout(&mut reply, grid_tracks(state), caps, true);
+    apply_detail_chrome(&mut reply, state, caps, 0);
+    if caps.action_labels {
+        reply["action_labels"] = locale::action_labels(caps.lang);
+    }
+    reply
 }
 
 fn resume_explore_fallback(state: &Value, v: &Value, lang: Lang) -> Reply {
@@ -1558,7 +1620,7 @@ fn start_detail(id: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, g
     if id == "list:genres" {
         let mut reply = json!({
             "items": build_genre_tiles(caps, 30),
-            "layout": "grid",
+            "layout": "rows",
             "next_cursor": null
         });
         if caps.links {
@@ -1572,8 +1634,8 @@ fn start_detail(id: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, g
     }
     if id == "list:moods" {
         let mut reply = json!({
-            "items": build_mood_tiles(caps, 20),
-            "layout": "grid",
+            "items": build_mood_tiles(caps, 20, true),
+            "layout": "rows",
             "next_cursor": null
         });
         if caps.links {
@@ -1584,6 +1646,27 @@ fn start_detail(id: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, g
             reply["action_labels"] = locale::action_labels(caps.lang);
         }
         return Ok(reply);
+    }
+    if let Some(mix_key) = id.strip_prefix("mood:") {
+        let (group, opt, ru_title, en_title) = locale::mood_option(mix_key).ok_or("Unknown mood.")?;
+        let title = caps.lang.text(ru_title, en_title);
+        let spec = api_spec(
+            "audio.getStreamMixAudios",
+            vec![
+                ("mix_id".into(), "general".into()),
+                ("count".into(), PAGE_SIZE.to_string()),
+                ("options".into(), json!({ group: [opt] }).to_string()),
+            ],
+        );
+        let st = json!({
+            "uid": uid, "page": page, "caps": caps_json(caps),
+            "sequential": sequential, "grid_tracks": grid.to_state_value(),
+            "my_lib": my_lib, "cookie_keys": cookie_keys,
+            "detail_heading": title,
+            "detail_subtitle": caps.lang.text("Подборка по настроению", "Mood mix"),
+            "back_id": "list:moods", "back_title": caps.lang.text("← Настроения", "← Moods")
+        });
+        return call_vk_with_retry(spec, "mood_tracks_done", st, caps.lang);
     }
     if id == "recs:all" {
         let spec = api_spec(
@@ -1605,23 +1688,24 @@ fn start_detail(id: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, g
     if let Some(genre_str) = id.strip_prefix("genre:") {
         let gid = genre_str.parse::<u64>().ok().filter(|n| locale::genre_name(*n, caps.lang).is_some()).ok_or("Unknown genre.")?;
         let title = locale::genre_name(gid, caps.lang).unwrap_or_default();
+        // `audio.getPopular` returns VK API error 3 ("Unknown method") on Web API v5.293.
+        // Search curated genre playlists instead so listeners get real covers and playable lists.
         let spec = api_spec(
-            "audio.getPopular",
+            "audio.searchPlaylists",
             vec![
-                ("genre_id".into(), gid.to_string()),
+                ("q".into(), title.to_owned()),
                 ("offset".into(), page.saturating_mul(PAGE_SIZE).to_string()),
                 ("count".into(), PAGE_SIZE.to_string()),
             ],
         );
         let st = json!({
-            "uid": uid, "page": page, "all_liked": false, "caps": caps_json(caps),
-            "sequential": sequential, "grid_tracks": grid.to_state_value(),
-            "my_lib": my_lib, "cookie_keys": cookie_keys,
+            "uid": uid, "page": page, "force_album": false, "caps": caps_json(caps),
+            "cookie_keys": cookie_keys,
             "detail_heading": title,
-            "detail_subtitle": caps.lang.text("Популярное по жанру", "Popular in genre"),
+            "detail_subtitle": caps.lang.text("Плейлисты по жанру", "Genre playlists"),
             "back_id": "list:genres", "back_title": caps.lang.text("← Жанры", "← Genres")
         });
-        return call_vk_with_retry(spec, "tracks_page", st, caps.lang);
+        return call_vk_with_retry(spec, "playlists_page", st, caps.lang);
     }
     if let Some(seed_str) = id.strip_prefix("similar:") {
         let tid = VkTrackId::parse_vk_pair(seed_str).ok_or("Invalid similar track seed.")?;

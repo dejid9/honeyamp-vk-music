@@ -11,7 +11,7 @@ fn manifest_validates_against_honeyamp_050() {
     let raw = include_bytes!("../plugin.json");
     let manifest = Manifest::parse(raw).expect("plugin.json must validate against honeyamp d536f37");
     assert_eq!(manifest.id, "dejid9.vk-music");
-    assert_eq!(manifest.version.to_string(), "0.4.0");
+    assert_eq!(manifest.version.to_string(), "0.4.1");
     assert_eq!(manifest.runtime, honeyamp_plugins::manifest::Runtime::Wasm);
     assert!(manifest.account.is_none());
     assert_eq!(manifest.provides["honeyamp.playback"].to_string(), "1.2.0");
@@ -663,17 +663,39 @@ fn explore_and_home_fallbacks_are_grouped_and_schema_valid() {
     // Genres, moods, and find detail pages all return headings + back links and no categories.
     let genres = start_detail("list:genres", 334765553, 0, caps, PlaybackMode::Sequential, TrackLayout::Rows, Value::Null, json!([])).unwrap();
     assert_eq!(genres["heading"]["title"], "Жанры");
+    assert_eq!(genres["layout"], "rows");
     assert_eq!(genres["links"][0]["id"], "tab:explore");
     honeyamp_plugins::source::Request::Detail { id: "list:genres".into(), cursor: None }
         .reply(genres)
         .expect("genres detail page must pass schema validation");
 
+    let genre_open = start_detail("genre:1", 334765553, 0, caps, PlaybackMode::Sequential, TrackLayout::Rows, Value::Null, json!([])).unwrap();
+    assert!(genre_open["$call"]["params"]["path"].as_str().unwrap().contains("audio.searchPlaylists"));
+    assert_eq!(genre_open["$call"]["params"]["form"]["q"], "Рок");
+    assert_eq!(genre_open["$call"]["state"]["detail_heading"], "Рок");
+
     let moods = start_detail("list:moods", 334765553, 0, caps, PlaybackMode::Sequential, TrackLayout::Rows, Value::Null, json!([])).unwrap();
     assert_eq!(moods["heading"]["title"], "Настроения и занятия");
+    assert_eq!(moods["layout"], "rows");
+    assert_eq!(moods["items"][0]["kind"], "station");
     assert_eq!(moods["links"][0]["id"], "tab:home");
     honeyamp_plugins::source::Request::Detail { id: "list:moods".into(), cursor: None }
         .reply(moods)
         .expect("moods detail page must pass schema validation");
+
+    let mood_open = start_detail("mood:vibe-happy", 334765553, 0, caps, PlaybackMode::Sequential, TrackLayout::Rows, Value::Null, json!([])).unwrap();
+    assert!(mood_open["$call"]["params"]["path"].as_str().unwrap().contains("audio.getStreamMixAudios"));
+    let mood_page = resume_mood_tracks(
+        &mood_open["$call"]["state"],
+        &json!({"result": {"status": 200, "text": json!({"response": [{"owner_id": 1, "id": 5, "title": "Sunny", "duration": 180, "is_licensed": true}]}).to_string()}}),
+        Lang::Ru,
+    )
+    .unwrap();
+    assert_eq!(mood_page["heading"]["title"], "Радостно");
+    assert_eq!(mood_page["items"][0]["id"], "track:1:5");
+    honeyamp_plugins::source::Request::Detail { id: "mood:vibe-happy".into(), cursor: None }
+        .reply(mood_page)
+        .expect("mood tracks detail page must pass schema validation");
 
     let find_call = start_detail("find:track:hello", 334765553, 0, caps, PlaybackMode::Sequential, TrackLayout::Rows, Value::Null, json!([])).unwrap();
     let find_page = resume_search_kind(

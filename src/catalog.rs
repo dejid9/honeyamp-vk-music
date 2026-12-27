@@ -673,7 +673,7 @@ pub fn build_genre_tiles(caps: Caps, limit: usize) -> Vec<Value> {
                 "id": format!("genre:{id}"),
                 "kind": "collection",
                 "title": title,
-                "subtitle": caps.lang.text("Популярное по жанру", "Popular in genre"),
+                "subtitle": caps.lang.text("Плейлисты по жанру", "Genre playlists"),
                 "open": true,
                 "play": false
             }))
@@ -681,20 +681,31 @@ pub fn build_genre_tiles(caps: Caps, limit: usize) -> Vec<Value> {
         .collect()
 }
 
-pub fn build_mood_tiles(caps: Caps, limit: usize) -> Vec<Value> {
+pub fn build_mood_tiles(caps: Caps, limit: usize, as_station: bool) -> Vec<Value> {
     CURATED_MOODS
         .iter()
         .take(limit)
         .map(|(mix_key, _, _, ru, en, ru_sub, en_sub)| {
-            json!({
-                "id": format!("mix:{mix_key}"),
-                "kind": "station",
-                "title": caps.lang.text(ru, en),
-                "subtitle": caps.lang.text(ru_sub, en_sub),
-                "play": true,
-                "open": false,
-                "radio_cursor": format!("start:mix:{mix_key}")
-            })
+            if as_station {
+                json!({
+                    "id": format!("mix:{mix_key}"),
+                    "kind": "station",
+                    "title": caps.lang.text(ru, en),
+                    "subtitle": caps.lang.text(ru_sub, en_sub),
+                    "play": true,
+                    "open": false,
+                    "radio_cursor": format!("start:mix:{mix_key}")
+                })
+            } else {
+                json!({
+                    "id": format!("mood:{mix_key}"),
+                    "kind": "collection",
+                    "title": caps.lang.text(ru, en),
+                    "subtitle": caps.lang.text(ru_sub, en_sub),
+                    "open": true,
+                    "play": false
+                })
+            }
         })
         .collect()
 }
@@ -788,14 +799,14 @@ pub fn build_explore_fallback(caps: Caps, recs: Vec<Value>) -> Value {
     }
     sections.push(ParsedSection {
         title: caps.lang.text("Жанры", "Genres").to_owned(),
-        layout: Layout::Grid,
-        items: build_genre_tiles(caps, 8),
+        layout: Layout::Rows,
+        items: build_genre_tiles(caps, 6),
         link: Some("list:genres".to_owned()),
     });
     sections.push(ParsedSection {
         title: caps.lang.text("Настроения и занятия", "Moods & activities").to_owned(),
-        layout: Layout::Grid,
-        items: build_mood_tiles(caps, 8),
+        layout: Layout::Rows,
+        items: build_mood_tiles(caps, 5, false),
         link: Some("list:moods".to_owned()),
     });
     if has_rest {
