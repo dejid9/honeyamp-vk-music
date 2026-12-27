@@ -26,7 +26,7 @@ use vk::{
 
 const PAGE_SIZE: u32 = 40;
 const MY_TRACKS_FETCH_SIZE: u32 = 80;
-const MY_TRACKS_MAX_PAGES: u32 = 3;
+const MY_TRACKS_MAX_PAGES: u32 = 2;
 const MAX_PLAYLIST_ITEMS: u32 = 100;
 const RADIO_FETCH_COUNT: u32 = 25;
 const RADIO_MAX_EMIT: usize = 20;
@@ -824,8 +824,15 @@ fn after_my_tracks_cache(state: &Value, v: &Value, lang: Lang) -> Reply {
         next["my_lib"] = lib.to_cache_value();
         return dispatch_after_cache(&next);
     }
-    // Keep cold `home` under the 16-hop broker limit (lazy-populate cache on explore/detail/search).
-    if state["source_op"] == "browse" && state["params"]["tab"] == "home" {
+    // Avoid blowing the 8-10s browse/detail deadline on cold `my_lib` cache misses.
+    let detail_id = state["params"]["id"].as_str().unwrap_or_default();
+    let skip_cold_fetch = (state["source_op"] == "browse"
+        && matches!(state["params"]["tab"].as_str(), Some("home" | "explore")))
+        || (state["source_op"] == "detail"
+            && (detail_id.starts_with("mood:")
+                || detail_id.starts_with("similar:")
+                || detail_id == "recs:all"));
+    if skip_cold_fetch {
         return dispatch_after_cache(state);
     }
     // Cache miss: automatically fetch user's library (up to 3 x 80 = 240 tracks)
@@ -1420,7 +1427,7 @@ fn resume_mood_tracks(state: &Value, v: &Value, lang: Lang) -> Reply {
             next["mix_diag"] = json!(format!("mood_page=err:{}", diag_err_code(&e)));
             let spec = api_spec(
                 "audio.getRecommendations",
-                vec![("offset".into(), "0".into()), ("count".into(), PAGE_SIZE.to_string())],
+                vec![("offset".into(), "0".into()), ("count".into(), "20".into())],
             );
             return call_vk_with_retry(spec, "mood_tracks_fallback", next, lang);
         }
@@ -1431,7 +1438,7 @@ fn resume_mood_tracks(state: &Value, v: &Value, lang: Lang) -> Reply {
         next["mix_diag"] = json!("mood_page=empty");
         let spec = api_spec(
             "audio.getRecommendations",
-            vec![("offset".into(), "0".into()), ("count".into(), PAGE_SIZE.to_string())],
+            vec![("offset".into(), "0".into()), ("count".into(), "20".into())],
         );
         return call_vk_with_retry(spec, "mood_tracks_fallback", next, lang);
     }
@@ -1819,7 +1826,7 @@ fn start_detail(id: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, g
             "audio.getStreamMixAudios",
             vec![
                 ("mix_id".into(), "general".into()),
-                ("count".into(), PAGE_SIZE.to_string()),
+                ("count".into(), "20".into()),
                 ("options".into(), json!({ group: [opt] }).to_string()),
             ],
         );

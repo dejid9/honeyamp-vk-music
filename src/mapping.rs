@@ -29,6 +29,7 @@ fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
 fn is_allowed_host(host: &str) -> bool {
     if host.eq_ignore_ascii_case("login.vk.ru")
         || host.eq_ignore_ascii_case("web.api.vk.ru")
+        || host.eq_ignore_ascii_case("raw.githubusercontent.com")
         || host.eq_ignore_ascii_case("psv4.vkuseraudio.ru")
         || host.eq_ignore_ascii_case("psv4.vkuseraudio.net")
         || host.eq_ignore_ascii_case("pp.vkuserphoto.ru")

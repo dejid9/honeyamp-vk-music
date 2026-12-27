@@ -11,7 +11,7 @@ fn manifest_validates_against_honeyamp_050() {
     let raw = include_bytes!("../plugin.json");
     let manifest = Manifest::parse(raw).expect("plugin.json must validate against honeyamp d536f37");
     assert_eq!(manifest.id, "dejid9.vk-music");
-    assert_eq!(manifest.version.to_string(), "0.4.4");
+    assert_eq!(manifest.version.to_string(), "0.4.5");
     assert_eq!(manifest.runtime, honeyamp_plugins::manifest::Runtime::Wasm);
     assert!(manifest.account.is_none());
     assert_eq!(manifest.provides["honeyamp.playback"].to_string(), "1.2.0");
@@ -662,6 +662,7 @@ fn explore_and_home_fallbacks_are_grouped_and_schema_valid() {
     assert_eq!(home["items"][mood_start]["kind"], "playlist");
     assert_eq!(home["items"][mood_start]["open"], true);
     assert_eq!(home["items"][mood_start]["actions"], json!([]));
+    assert!(home["items"][mood_start]["artwork"].as_str().unwrap().starts_with("https://raw.githubusercontent.com/dejid9/honeyamp-vk-music/feat/wasm/assets/covers/"));
     honeyamp_plugins::source::Request::Browse { tab: "home".into(), cursor: None }
         .reply(home)
         .expect("home fallback must pass honeyamp schema validation");
@@ -773,6 +774,8 @@ fn catalog_home_response_too_large_triggers_fallback_and_saves_diag() {
     assert_eq!(host_err, VkError::NetworkCode("host_error:read_fail".into()));
     let https_err = VkError::from_host_error(&json!({"code": "host_error", "message": "HTTPS request failed"}));
     assert_eq!(https_err, VkError::NetworkCode("host_error:https_fail".into()));
+    let denied_err = VkError::from_host_error(&json!({"code": "host_error", "message": "network access denied"}));
+    assert_eq!(denied_err, VkError::NetworkCode("host_error:timeout_or_denied".into()));
     let unknown_err = VkError::from_host_error(&json!({"code": "host_error", "message": "secret_value_should_not_leak"}));
     assert_eq!(unknown_err, VkError::NetworkCode("host_error".into()));
 }

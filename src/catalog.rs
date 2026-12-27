@@ -747,12 +747,16 @@ pub fn build_mood_tiles(caps: Caps, limit: usize, as_station: bool) -> Vec<Value
         .iter()
         .take(limit)
         .map(|(mix_key, _, _, ru, en, ru_sub, en_sub)| {
+            let artwork = format!(
+                "https://raw.githubusercontent.com/dejid9/honeyamp-vk-music/feat/wasm/assets/covers/{mix_key}.png"
+            );
             if as_station {
                 json!({
                     "id": format!("mix:{mix_key}"),
                     "kind": "station",
                     "title": caps.lang.text(ru, en),
                     "subtitle": caps.lang.text(ru_sub, en_sub),
+                    "artwork": artwork,
                     "play": true,
                     "open": false,
                     "radio_cursor": format!("start:mix:{mix_key}")
@@ -763,6 +767,7 @@ pub fn build_mood_tiles(caps: Caps, limit: usize, as_station: bool) -> Vec<Value
                     "kind": "playlist",
                     "title": caps.lang.text(ru, en),
                     "subtitle": caps.lang.text(ru_sub, en_sub),
+                    "artwork": artwork,
                     "open": true
                 });
                 if caps.item_actions {
