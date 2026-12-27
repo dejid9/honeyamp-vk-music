@@ -176,7 +176,7 @@ fn header_title(block: &Value) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn pick_section_blocks<'a>(resp: &'a Value, want_explore: bool) -> (usize, &'a [Value]) {
+fn pick_section_blocks(resp: &Value, want_explore: bool) -> (usize, &[Value]) {
     if let Some(sec_arr) = resp["catalog"]["sections"].as_array() {
         let default_id = resp["catalog"]["default_section"].as_str();
         let wanted_key = if want_explore { "explore" } else { "general" };
