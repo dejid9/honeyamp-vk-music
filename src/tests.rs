@@ -518,7 +518,7 @@ fn algorithmic_playlists_accept_negative_ids_and_block_manual_delete() {
     );
 
     let caps = Caps::from_params(&json!({"locale": "ru", "links": true, "item_actions": true}));
-    let gen = playlist_item(
+    let generated = playlist_item(
         &json!({
             "owner_id": 334765553,
             "id": -21,
@@ -534,10 +534,10 @@ fn algorithmic_playlists_accept_negative_ids_and_block_manual_delete() {
         Some(334765553),
     )
     .unwrap();
-    assert_eq!(gen["id"], "playlist:334765553:-21:abc123");
-    assert_eq!(gen["kind"], "playlist");
-    assert_eq!(gen["actions"], json!([]));
-    assert!(gen.get("liked").is_none());
+    assert_eq!(generated["id"], "playlist:334765553:-21:abc123");
+    assert_eq!(generated["kind"], "playlist");
+    assert_eq!(generated["actions"], json!([]));
+    assert!(generated.get("liked").is_none());
 
     // Manual like/delete must reject generated negative playlist IDs.
     let err = handle(Request {
