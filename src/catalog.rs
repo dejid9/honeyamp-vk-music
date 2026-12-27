@@ -758,14 +758,17 @@ pub fn build_mood_tiles(caps: Caps, limit: usize, as_station: bool) -> Vec<Value
                     "radio_cursor": format!("start:mix:{mix_key}")
                 })
             } else {
-                json!({
+                let mut item = json!({
                     "id": format!("mood:{mix_key}"),
-                    "kind": "collection",
+                    "kind": "playlist",
                     "title": caps.lang.text(ru, en),
                     "subtitle": caps.lang.text(ru_sub, en_sub),
-                    "open": true,
-                    "play": false
-                })
+                    "open": true
+                });
+                if caps.item_actions {
+                    item["actions"] = json!([]);
+                }
+                item
             }
         })
         .collect()
@@ -855,7 +858,7 @@ pub fn build_explore_fallback(caps: Caps, recs: Vec<Value>) -> Value {
     });
     sections.push(ParsedSection {
         title: caps.lang.text("Настроения и занятия", "Moods & activities").to_owned(),
-        layout: "rows".to_owned(),
+        layout: "grid".to_owned(),
         items: build_mood_tiles(caps, 5, false),
         link: Some("list:moods".to_owned()),
     });

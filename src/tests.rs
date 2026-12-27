@@ -11,7 +11,7 @@ fn manifest_validates_against_honeyamp_050() {
     let raw = include_bytes!("../plugin.json");
     let manifest = Manifest::parse(raw).expect("plugin.json must validate against honeyamp d536f37");
     assert_eq!(manifest.id, "dejid9.vk-music");
-    assert_eq!(manifest.version.to_string(), "0.4.3");
+    assert_eq!(manifest.version.to_string(), "0.4.4");
     assert_eq!(manifest.runtime, honeyamp_plugins::manifest::Runtime::Wasm);
     assert!(manifest.account.is_none());
     assert_eq!(manifest.provides["honeyamp.playback"].to_string(), "1.2.0");
@@ -656,6 +656,12 @@ fn explore_and_home_fallbacks_are_grouped_and_schema_valid() {
     );
     assert!(home["sections"].as_array().unwrap().len() >= 5);
     assert_eq!(home["items"][0]["id"], "vk-recom");
+    let mood_sec_idx = home["sections"].as_array().unwrap().iter().position(|s| s["title"] == "Настроения и занятия").unwrap();
+    assert_eq!(home["sections"][mood_sec_idx]["layout"], "grid");
+    let mood_start = home["sections"][mood_sec_idx]["start"].as_u64().unwrap() as usize;
+    assert_eq!(home["items"][mood_start]["kind"], "playlist");
+    assert_eq!(home["items"][mood_start]["open"], true);
+    assert_eq!(home["items"][mood_start]["actions"], json!([]));
     honeyamp_plugins::source::Request::Browse { tab: "home".into(), cursor: None }
         .reply(home)
         .expect("home fallback must pass honeyamp schema validation");

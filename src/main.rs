@@ -1023,7 +1023,7 @@ pub fn build_home_fallback_page(
     });
     sections.push(ParsedSection {
         title: caps.lang.text("Настроения и занятия", "Moods & activities").to_owned(),
-        layout: "rows".to_owned(),
+        layout: "grid".to_owned(),
         items: build_mood_tiles(caps, 5, false),
         link: Some("list:moods".to_owned()),
     });
@@ -1226,7 +1226,7 @@ fn resume_home_catalog(state: &Value, v: &Value, lang: Lang) -> Reply {
     if !summary.has_moods && sections.len() < max_cat {
         sections.push(ParsedSection {
             title: caps.lang.text("Настроения и занятия", "Moods & activities").to_owned(),
-            layout: "rows".to_owned(),
+            layout: "grid".to_owned(),
             items: build_mood_tiles(caps, 5, false),
             link: Some("list:moods".to_owned()),
         });
@@ -1391,7 +1391,7 @@ fn resume_explore_catalog(state: &Value, v: &Value, lang: Lang) -> Reply {
     if !summary.has_moods && sections.len() < MAX_PAGE_SECTIONS {
         sections.push(ParsedSection {
             title: caps.lang.text("Настроения и занятия", "Moods & activities").to_owned(),
-            layout: "rows".to_owned(),
+            layout: "grid".to_owned(),
             items: build_mood_tiles(caps, 5, false),
             link: Some("list:moods".to_owned()),
         });
