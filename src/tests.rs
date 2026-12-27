@@ -9,9 +9,9 @@ use honeyamp_plugins::Manifest;
 #[test]
 fn manifest_validates_against_honeyamp_050() {
     let raw = include_bytes!("../plugin.json");
-    let manifest = Manifest::parse(raw).expect("plugin.json must validate against honeyamp aae3cd0");
+    let manifest = Manifest::parse(raw).expect("plugin.json must validate against honeyamp d536f37");
     assert_eq!(manifest.id, "dejid9.vk-music");
-    assert_eq!(manifest.version.to_string(), "0.3.9");
+    assert_eq!(manifest.version.to_string(), "0.4.0");
     assert_eq!(manifest.runtime, honeyamp_plugins::manifest::Runtime::Wasm);
     assert!(manifest.account.is_none());
     assert_eq!(manifest.provides["honeyamp.playback"].to_string(), "1.2.0");
@@ -497,4 +497,246 @@ fn auto_mode_uses_range_for_cs_nodes_and_sequential_for_psv4() {
     assert!(radio_items[0]["stream"].get("sequential").is_none());
     assert_eq!(radio_items[1]["id"], "track:-173135991:456240540.s");
     assert_eq!(radio_items[1]["stream"]["sequential"], true);
+}
+
+#[test]
+fn algorithmic_playlists_accept_negative_ids_and_block_manual_delete() {
+    let parsed = VkPlaylistId::parse_item_id("playlist:334765553:-21:abc123def456").unwrap();
+    assert_eq!(parsed.owner_id, 334765553);
+    assert_eq!(parsed.id, -21);
+    assert!(!parsed.is_album);
+    assert_eq!(parsed.to_item_id(), "playlist:334765553:-21:abc123def456");
+
+    assert_eq!(
+        parse_link_or_id("https://vk.ru/audios334765553?z=audio_playlist334765553_-21_abc123"),
+        Some(LinkTarget::Playlist(VkPlaylistId {
+            owner_id: 334765553,
+            id: -21,
+            access_key: Some("abc123".into()),
+            is_album: false
+        }))
+    );
+
+    let caps = Caps::from_params(&json!({"locale": "ru", "links": true, "item_actions": true}));
+    let gen = playlist_item(
+        &json!({
+            "owner_id": 334765553,
+            "id": -21,
+            "access_key": "abc123",
+            "type": "generated",
+            "title": "Для вас",
+            "count": 100,
+            "photo": {"width": 300, "height": 300, "photo_300": "https://sun9-51.vkuserphoto.ru/algo.jpg"}
+        }),
+        caps,
+        HostAllowlist::global(),
+        None,
+        Some(334765553),
+    )
+    .unwrap();
+    assert_eq!(gen["id"], "playlist:334765553:-21:abc123");
+    assert_eq!(gen["kind"], "playlist");
+    assert_eq!(gen["actions"], json!([]));
+    assert!(gen.get("liked").is_none());
+
+    // Manual like/delete must reject generated negative playlist IDs.
+    let err = handle(Request {
+        method: "resume".into(),
+        params: json!({
+            "state": {
+                "op": "like_pl_uid", "lang": "ru", "add": false,
+                "owner_id": 111, "playlist_id": -21, "cookie_keys": ["remixsid"]
+            },
+            "result": {"value": 334765553}
+        }),
+    })
+    .unwrap_err();
+    assert!(err.contains("алгоритмический"));
+
+    // Playlist reply without metadata still gets a fallback heading + in-page back link.
+    let pl_state = json!({
+        "uid": 334765553, "page": 0, "pl_id": "playlist:334765553:-21:abc",
+        "is_album": false, "caps": {"locale": "ru", "links": true}, "sequential": true
+    });
+    let reply = format_playlist_reply(&pl_state, &json!({"count": 0, "items": []}), None);
+    assert_eq!(reply["heading"]["title"], "Плейлист");
+    assert_eq!(reply["links"][0]["id"], "tab:home");
+    honeyamp_plugins::source::Request::Detail { id: "playlist:334765553:-21:abc".into(), cursor: None }
+        .reply(reply)
+        .expect("fallback playlist page must pass honeyamp schema validation");
+}
+
+#[test]
+fn catalog_parser_handles_headers_friends_mixes_and_schema_limits() {
+    let caps = Caps::from_params(&json!({"locale": "ru", "links": true, "item_actions": true, "queue_metadata": true, "stream_details": true}));
+    let resp = json!({
+        "catalog": {
+            "default_section": "general",
+            "sections": [{
+                "id": "general",
+                "blocks": [
+                    {"id": "h0", "data_type": "none", "layout": {"name": "header", "title": "Собрано алгоритмами"}},
+                    {"id": "b_algo", "data_type": "music_playlists", "playlists_ids": ["334765553_-21"]},
+                    {"id": "h1", "data_type": "none", "layout": {"name": "header", "title": "ТОЛЬКО В VK МУЗЫКЕ"}},
+                    {"id": "h2", "data_type": "none", "layout": {"name": "header", "title": "Слушайте друг друга"}},
+                    {"id": "b_friends", "data_type": "music_recommended_playlists", "recommended_playlists": [
+                        {"owner_id": 77, "percentage": 97, "audios": ["77_100"]}
+                    ]},
+                    {"id": "h3", "data_type": "none", "layout": {"name": "header", "title": "Похоже на papaoutai"}},
+                    {"id": "b_sim", "data_type": "music_audios", "audios_ids": ["77_100"]},
+                    {"id": "h4", "data_type": "none", "layout": {"name": "header", "title": "Миксы"}},
+                    {"id": "b_mix", "data_type": "audio_stream_mixes", "mix_ids": ["mix_rock"]},
+                    {"id": "b_radio", "data_type": "radiostations", "radio_stations_ids": ["1"]}
+                ]
+            }]
+        },
+        "playlists": [
+            {"owner_id": 334765553, "id": -21, "access_key": "k1", "type": "generated", "title": "Для вас", "count": 100}
+        ],
+        "audios": [
+            {"owner_id": 77, "id": 100, "title": "Collide", "artist": "Justine Skye", "duration": 260, "is_licensed": true}
+        ],
+        "profiles": [
+            {"id": 77, "first_name": "Анастасия", "last_name": "Плотникова"}
+        ],
+        "audio_stream_mixes": [
+            {"id": "mix_rock", "title": "Рок", "subtitle": "Микс по жанру"}
+        ]
+    });
+
+    let (sections, summary) = parse_catalog_sections(&resp, false, caps, HostAllowlist::global(), 334765553, None, PlaybackMode::Sequential);
+    assert_eq!(sections.len(), 4);
+    assert!(summary.has_algo && summary.has_friends && summary.has_similar);
+    assert_eq!(sections[0].title, "Собрано алгоритмами");
+    assert_eq!(sections[0].items[0]["id"], "playlist:334765553:-21:k1");
+    assert_eq!(sections[1].title, "Слушайте друг друга");
+    assert!(sections[1].items[0]["subtitle"].as_str().unwrap().contains("97%"));
+    assert_eq!(sections[2].title, "Похоже на papaoutai");
+    assert_eq!(sections[3].items[0]["kind"], "station");
+    assert_eq!(sections[3].items[0]["radio_cursor"], "start:mix:mix_rock");
+
+    let page = assemble_page(sections, caps, MAX_PAGE_SECTIONS, MAX_PAGE_ITEMS, None);
+    honeyamp_plugins::source::Request::Browse { tab: "home".into(), cursor: None }
+        .reply(page)
+        .expect("catalog home page must pass honeyamp schema validation");
+}
+
+#[test]
+fn explore_and_home_fallbacks_are_grouped_and_schema_valid() {
+    let caps = Caps::from_params(&json!({"locale": "ru", "links": true, "item_actions": true, "queue_metadata": true}));
+    let allow = HostAllowlist::global();
+    let sample_tracks: Vec<Value> = (1..=14)
+        .filter_map(|i| {
+            track_item_mode(
+                &json!({"owner_id": 1, "id": i, "title": format!("Song {i}"), "artist": "Art", "duration": 180, "is_licensed": true}),
+                caps,
+                allow,
+                None,
+                None,
+                None,
+                PlaybackMode::Sequential,
+            )
+        })
+        .collect();
+
+    let explore = build_explore_fallback(caps, sample_tracks.clone());
+    assert!(explore["sections"].as_array().unwrap().len() >= 4);
+    honeyamp_plugins::source::Request::Browse { tab: "explore".into(), cursor: None }
+        .reply(explore)
+        .expect("explore fallback must pass honeyamp schema validation");
+
+    let home = build_home_fallback_page(
+        caps,
+        vec![json!({"id": "playlist:1:2", "kind": "playlist", "title": "My List", "open": true})],
+        Vec::new(),
+        sample_tracks[..4].to_vec(),
+        sample_tracks[4..8].to_vec(),
+        Some("Похоже на Song 1".into()),
+        Some("similar:1_1".into()),
+    );
+    assert!(home["sections"].as_array().unwrap().len() >= 5);
+    assert_eq!(home["items"][0]["id"], "vk-recom");
+    honeyamp_plugins::source::Request::Browse { tab: "home".into(), cursor: None }
+        .reply(home)
+        .expect("home fallback must pass honeyamp schema validation");
+
+    // Genres, moods, and find detail pages all return headings + back links and no categories.
+    let genres = start_detail("list:genres", 334765553, 0, caps, PlaybackMode::Sequential, TrackLayout::Rows, Value::Null, json!([])).unwrap();
+    assert_eq!(genres["heading"]["title"], "Жанры");
+    assert_eq!(genres["links"][0]["id"], "tab:explore");
+    honeyamp_plugins::source::Request::Detail { id: "list:genres".into(), cursor: None }
+        .reply(genres)
+        .expect("genres detail page must pass schema validation");
+
+    let moods = start_detail("list:moods", 334765553, 0, caps, PlaybackMode::Sequential, TrackLayout::Rows, Value::Null, json!([])).unwrap();
+    assert_eq!(moods["heading"]["title"], "Настроения и занятия");
+    assert_eq!(moods["links"][0]["id"], "tab:home");
+    honeyamp_plugins::source::Request::Detail { id: "list:moods".into(), cursor: None }
+        .reply(moods)
+        .expect("moods detail page must pass schema validation");
+
+    let find_call = start_detail("find:track:hello", 334765553, 0, caps, PlaybackMode::Sequential, TrackLayout::Rows, Value::Null, json!([])).unwrap();
+    let find_page = resume_search_kind(
+        &find_call["$call"]["state"],
+        &json!({"result": {"status": 200, "text": json!({"response": {"count": 1, "items": [{"owner_id": 1, "id": 9, "title": "Hello", "duration": 120, "is_licensed": true}]}}).to_string()}}),
+        Lang::Ru,
+    )
+    .unwrap();
+    assert_eq!(find_page["heading"]["title"], "Треки: hello");
+    assert!(find_page.get("categories").is_none());
+    honeyamp_plugins::source::Request::Detail { id: "find:track:hello".into(), cursor: None }
+        .reply(find_page)
+        .expect("find detail page must pass schema validation");
+}
+
+#[test]
+fn mood_mix_calls_stream_mix_audios_and_falls_back_cleanly() {
+    let call = start_radio(&json!({"cursor": "start:mix:vibe-happy", "locale": "ru"}), PlaybackMode::Sequential, json!(["remixsid"])).unwrap();
+    assert!(call["$call"]["params"]["path"].as_str().unwrap().contains("audio.getStreamMixAudios"));
+    assert_eq!(call["$call"]["params"]["form"]["mix_id"], "general");
+    assert_eq!(call["$call"]["params"]["form"]["options"], r#"{"vibes":["happy"]}"#);
+
+    let fallback = resume_radio_mix(
+        &call["$call"]["state"],
+        &json!({"result": {"status": 200, "text": r#"{"error":{"error_code":100}}"#}}),
+        Lang::Ru,
+    )
+    .unwrap();
+    assert!(fallback["$call"]["params"]["path"].as_str().unwrap().contains("audio.getRecommendations"));
+    assert_eq!(fallback["$call"]["state"]["mix_diag"], "mix=err:api_100");
+
+    let saved = resume_radio_mix_fallback(
+        &fallback["$call"]["state"],
+        &json!({"result": {"status": 200, "text": json!({"response": {"items": [{"owner_id": 1, "id": 3, "title": "Joy", "duration": 180, "is_licensed": true}]}}).to_string()}}),
+        Lang::Ru,
+    )
+    .unwrap();
+    assert_eq!(saved["$call"]["method"], "storage.set");
+    assert_eq!(saved["$call"]["params"]["key"], CATALOG_DIAG_KEY);
+    let reply = handle(Request {
+        method: "resume".into(),
+        params: json!({"state": saved["$call"]["state"], "result": null}),
+    })
+    .unwrap();
+    assert_eq!(reply["items"][0]["id"], "track:1:3");
+}
+
+#[test]
+fn catalog_home_response_too_large_triggers_fallback_and_saves_diag() {
+    let call = start_browse("home", 334765553, 0, Caps::from_params(&json!({"locale": "ru", "links": true})), PlaybackMode::Sequential, TrackLayout::Rows, Value::Null, json!(["remixsid"])).unwrap();
+    assert!(call["$call"]["params"]["path"].as_str().unwrap().contains("catalog.getAudio"));
+    let diag_step = resume_home_catalog(
+        &call["$call"]["state"],
+        &json!({"error": {"code": "response_too_large"}}),
+        Lang::Ru,
+    )
+    .unwrap();
+    assert_eq!(diag_step["$call"]["method"], "storage.set");
+    assert_eq!(diag_step["$call"]["params"]["value"], "home=err:response_too_large");
+    let fb = handle(Request {
+        method: "resume".into(),
+        params: json!({"state": diag_step["$call"]["state"], "result": null}),
+    })
+    .unwrap();
+    assert!(fb["$call"]["params"]["path"].as_str().unwrap().contains("audio.getPlaylists"));
 }

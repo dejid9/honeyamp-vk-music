@@ -189,7 +189,7 @@ impl VkTrackId {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VkPlaylistId {
     pub owner_id: i64,
-    pub id: u64,
+    pub id: i64,
     pub access_key: Option<String>,
     pub is_album: bool,
 }
@@ -210,7 +210,7 @@ impl VkPlaylistId {
             .or_else(|| raw.strip_prefix("playlist:").map(|r| (false, r)))?;
         let mut parts = rest.split(':');
         let owner_id = parts.next()?.parse::<i64>().ok()?;
-        let id = parts.next()?.parse::<u64>().ok().filter(|n| *n > 0)?;
+        let id = parts.next()?.parse::<i64>().ok().filter(|n| *n != 0)?;
         let access_key = match parts.next() {
             Some(k) if valid_key(k) => Some(k.to_owned()),
             Some(_) => return None,
@@ -229,6 +229,18 @@ pub fn valid_key(s: &str) -> bool {
 
 pub fn valid_artist_id(s: &str) -> bool {
     (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+pub fn valid_catalog_id(s: &str) -> bool {
+    (1..=128).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
+}
+
+pub fn valid_catalog_cursor(s: &str) -> bool {
+    (1..=512).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_graphic())
+}
+
+pub fn valid_mix_id(s: &str) -> bool {
+    (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
 /// Target parsed from a pasted VK Music URL or canonical plugin ID.
@@ -304,7 +316,7 @@ pub fn parse_link_or_id(raw: &str) -> Option<LinkTarget> {
 fn parse_playlist_pair(raw: &str, force_album: bool) -> Option<VkPlaylistId> {
     let mut parts = raw.split('_');
     let owner_id = parts.next()?.parse::<i64>().ok()?;
-    let id = parts.next()?.parse::<u64>().ok().filter(|n| *n > 0)?;
+    let id = parts.next()?.parse::<i64>().ok().filter(|n| *n != 0)?;
     let access_key = match parts.next() {
         Some(k) if valid_key(k) => Some(k.to_owned()),
         Some(_) => return None,
@@ -313,7 +325,7 @@ fn parse_playlist_pair(raw: &str, force_album: bool) -> Option<VkPlaylistId> {
     if parts.next().is_some() {
         return None;
     }
-    Some(VkPlaylistId { owner_id, id, access_key, is_album: force_album })
+    Some(VkPlaylistId { owner_id, id, access_key, is_album: force_album && id > 0 })
 }
 
 pub fn clean(s: &str) -> String {
@@ -558,9 +570,9 @@ pub fn first_artist_id(track: &Value) -> Option<String> {
 pub fn album_id_from_track(track: &Value) -> Option<String> {
     let album = track["album"].as_object()?;
     let owner_id = album.get("owner_id")?.as_i64()?;
-    let id = album.get("id")?.as_u64().filter(|n| *n > 0)?;
+    let id = album.get("id")?.as_i64().filter(|n| *n != 0)?;
     let access_key = album.get("access_key").and_then(Value::as_str).filter(|k| valid_key(k)).map(str::to_owned);
-    Some(VkPlaylistId { owner_id, id, access_key, is_album: true }.to_item_id())
+    Some(VkPlaylistId { owner_id, id, access_key, is_album: id > 0 }.to_item_id())
 }
 
 pub fn like_actions(liked: bool) -> Value {
@@ -790,13 +802,18 @@ pub fn playlist_item(
     my_uid: Option<i64>,
 ) -> Option<Value> {
     let owner_id = pl["owner_id"].as_i64()?;
-    let id = pl["id"].as_u64().filter(|n| *n > 0)?;
+    let id = pl["id"].as_i64().filter(|n| *n != 0)?;
     let title = clean(pl["title"].as_str().unwrap_or_default());
     if title.is_empty() {
         return None;
     }
     let access_key = pl["access_key"].as_str().filter(|k| valid_key(k)).map(str::to_owned);
-    let is_album = force_album.unwrap_or_else(|| pl["type"].as_u64() == Some(1) || pl["type"].as_str() == Some("album"));
+    let generated = id < 0 || pl["type"].as_str() == Some("generated");
+    let is_album = if generated {
+        false
+    } else {
+        force_album.unwrap_or_else(|| pl["type"].as_u64() == Some(1) || pl["type"].as_str() == Some("album"))
+    };
     let pid = VkPlaylistId { owner_id, id, access_key, is_album };
     let mut parts = Vec::new();
     if let Some(sub) = pl["subtitle"].as_str().map(clean).filter(|s| !s.is_empty()) {
@@ -814,7 +831,7 @@ pub fn playlist_item(
         parts.push(tracks_count(count, caps.lang));
     }
     let subtitle = parts.join(" · ").chars().take(512).collect::<String>();
-    let owned_by_me = my_uid.is_some_and(|u| u == owner_id);
+    let owned_by_me = my_uid.is_some_and(|u| u == owner_id) || generated;
     let liked = if owned_by_me { None } else { pl["is_following"].as_bool() };
     let mut item = json!({
         "id": pid.to_item_id(),
@@ -835,6 +852,37 @@ pub fn playlist_item(
         } else {
             item["actions"] = like_actions(liked == Some(true));
         }
+    }
+    Some(item)
+}
+
+pub fn mix_station_item(
+    mix_id: &str,
+    title: &str,
+    subtitle: Option<&str>,
+    artwork: Option<String>,
+    allow: &HostAllowlist,
+) -> Option<Value> {
+    if !valid_mix_id(mix_id) {
+        return None;
+    }
+    let title = clean(title);
+    if title.is_empty() {
+        return None;
+    }
+    let mut item = json!({
+        "id": format!("mix:{mix_id}"),
+        "kind": "station",
+        "title": title,
+        "play": true,
+        "open": false,
+        "radio_cursor": format!("start:mix:{mix_id}")
+    });
+    if let Some(sub) = subtitle.map(clean).filter(|s| !s.is_empty()) {
+        item["subtitle"] = json!(sub);
+    }
+    if let Some(url) = artwork.filter(|u| allowed_artwork_url(u, allow).is_some()) {
+        item["artwork"] = json!(url);
     }
     Some(item)
 }

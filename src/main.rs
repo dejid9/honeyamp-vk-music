@@ -1,14 +1,20 @@
+mod catalog;
 mod locale;
 mod mapping;
 mod vk;
 
+use catalog::{
+    MAX_PAGE_ITEMS, MAX_PAGE_SECTIONS, ParsedSection, assemble_page, build_explore_fallback, build_genre_tiles,
+    build_mood_tiles, parse_block_items_page, parse_catalog_sections, vk_mix_hero,
+};
 use honeyamp_plugin_sdk::source::{Layout, Navigation, Page};
 use honeyamp_plugin_sdk::{Request, Value, export};
 use locale::Lang;
 use mapping::{
     AlbumOverride, Caps, HostAllowlist, LinkTarget, VkPlaylistId, VkTrackId, artist_item, clean, is_playable_track,
     like_actions, parse_link_or_id, playlist_item, resolve_audio_url, stream_metadata, strip_stream_details,
-    track_fingerprint, track_item_inner, url_host, valid_artist_id,
+    track_fingerprint, track_item_inner, url_host, valid_artist_id, valid_catalog_cursor, valid_catalog_id,
+    valid_mix_id,
 };
 use serde_json::json;
 use std::collections::HashSet;
@@ -27,6 +33,7 @@ const RADIO_MAX_EMIT: usize = 20;
 const UID_CACHE_KEY: &str = "vk_uid";
 const MY_TRACKS_CACHE_KEY: &str = "my_tracks";
 const RESOLVE_DIAG_KEY: &str = "last_resolve_diag";
+const CATALOG_DIAG_KEY: &str = "last_catalog_diag";
 
 type Reply = Result<Value, String>;
 
@@ -333,6 +340,22 @@ fn resume(v: &Value) -> Reply {
                 Some(d) => format!("{base}\n[diag: {d}]"),
                 None => base.to_owned(),
             };
+            Ok(json!({
+                "$call": {
+                    "method": "storage.get",
+                    "on_error": true,
+                    "params": {"area": "cache", "key": CATALOG_DIAG_KEY},
+                    "state": {"op": "check_cat_diag", "message": msg, "lang": lang_code(lang)}
+                }
+            }))
+        }
+        "check_cat_diag" => {
+            let base = state["message"].as_str().unwrap_or_default();
+            let cat = if v["error"].is_null() { v["result"]["value"].as_str() } else { None };
+            let msg = match cat.filter(|s| !s.is_empty()) {
+                Some(c) => format!("{base}\n[cat: {c}]"),
+                None => base.to_owned(),
+            };
             Ok(json!({"message": msg}))
         }
         "after_settings" => after_settings(&state["source_op"], &state["params"], &v["result"]),
@@ -494,7 +517,15 @@ fn resume(v: &Value) -> Reply {
                 };
                 return Err(msg.into());
             }
-            let pid = state["playlist_id"].as_u64().unwrap_or(0);
+            let pid = state["playlist_id"].as_i64().unwrap_or(0);
+            if pid < 0 {
+                return Err(lang
+                    .text(
+                        "Этот алгоритмический плейлист нельзя добавить или удалить вручную.",
+                        "This algorithmic playlist cannot be added or removed manually.",
+                    )
+                    .into());
+            }
             let mut params = vec![("owner_id".into(), owner_id.to_string()), ("playlist_id".into(), pid.to_string())];
             if let Some(key) = state["access_key"].as_str() {
                 params.push(("access_key".into(), key.to_owned()));
@@ -534,9 +565,14 @@ fn resume(v: &Value) -> Reply {
             }
             Ok(reply)
         }
+        "home_catalog" => resume_home_catalog(state, v, lang),
         "home_playlists" => resume_home_playlists(state, v, lang),
         "home_albums" => resume_home_albums(state, v, lang),
         "home_tracks" => resume_home_tracks(state, v, lang),
+        "home_similar" => resume_home_similar(state, v, lang),
+        "explore_catalog" => resume_explore_catalog(state, v, lang),
+        "explore_fallback" => resume_explore_fallback(state, v, lang),
+        "catalog_block" => resume_catalog_block(state, v, lang),
         "tracks_page" => resume_tracks_page(state, v, lang),
         "playlists_page" => resume_playlists_page(state, v, lang),
         "recs_page" => resume_recs_page(state, v, lang),
@@ -558,9 +594,14 @@ fn resume(v: &Value) -> Reply {
         "resolve_done" => resume_resolve(state, v, lang),
         "resolve_probed" => resume_resolve_probed(state, v, lang),
         "radio_done" => resume_radio(state, v, lang),
+        "radio_mix_done" => resume_radio_mix(state, v, lang),
+        "radio_mix_fallback" => resume_radio_mix_fallback(state, v, lang),
         "radio_fallback_nouid" => resume_radio_nouid(state, v, lang),
         "radio_fallback_mine" => resume_radio_mine(state, v, lang),
         "radio_fallback_seed" => resume_radio_seed(state, v, lang),
+        "after_cat_diag_reply" => Ok(state["reply"].clone()),
+        "after_cat_diag_home_fallback" => start_home_classic_fallback(state, lang),
+        "after_cat_diag_explore_fallback" => start_explore_classic_fallback(state, lang),
         _ => Err("Unknown continuation.".into()),
     }
 }
@@ -710,7 +751,12 @@ fn after_uid(state: &Value, v: &Value) -> Reply {
 fn dispatch_with_uid(state: &Value) -> Reply {
     let source_op = state["source_op"].as_str().unwrap_or_default();
     let params = &state["params"];
-    let needs_cache = matches!(source_op, "detail" | "search") || (source_op == "browse" && params["tab"] == "explore");
+    let id = params["id"].as_str().unwrap_or_default();
+    let skip_cache = (source_op == "detail" && matches!(id, "list:genres" | "list:moods"))
+        || (source_op == "detail" && id.starts_with("records:"));
+    let needs_cache = !skip_cache
+        && (matches!(source_op, "detail" | "search")
+            || (source_op == "browse" && matches!(params["tab"].as_str(), Some("explore" | "home"))));
     if needs_cache {
         let mut next = state.clone();
         next["op"] = json!("after_my_tracks_cache");
@@ -733,6 +779,10 @@ fn after_my_tracks_cache(state: &Value, v: &Value, lang: Lang) -> Reply {
         let mut next = state.clone();
         next["my_lib"] = lib.to_cache_value();
         return dispatch_after_cache(&next);
+    }
+    // Keep cold `home` under the 16-hop broker limit (lazy-populate cache on explore/detail/search).
+    if state["source_op"] == "browse" && state["params"]["tab"] == "home" {
+        return dispatch_after_cache(state);
     }
     // Cache miss: automatically fetch user's library (up to 3 x 80 = 240 tracks)
     // so tracks in playlists/search/explore get accurate liked marks.
@@ -828,15 +878,27 @@ fn dispatch_after_cache(state: &Value) -> Reply {
     let params = &state["params"];
     let caps = Caps::from_params(params);
     let uid = state["uid"].as_i64().ok_or("Missing user ID.")?;
-    let page = parse_cursor(&params["cursor"])?;
     let mode = playback_mode(state);
     let grid = grid_tracks(state);
     let my_lib = state["my_lib"].clone();
     let cookies = state["cookie_keys"].clone();
 
+    if source_op == "detail" {
+        let id = params["id"].as_str().ok_or("Missing item ID.")?;
+        if let Some(block_id) = id.strip_prefix("cat:") {
+            let cursor = match &params["cursor"] {
+                Value::Null => None,
+                Value::String(s) if valid_catalog_cursor(s) => Some(s.as_str()),
+                _ => return Err("Invalid cursor.".into()),
+            };
+            return start_catalog_block(block_id, cursor, uid, caps, mode, grid, my_lib, cookies);
+        }
+        let page = parse_cursor(&params["cursor"])?;
+        return start_detail(id, uid, page, caps, mode, grid, my_lib, cookies);
+    }
+    let page = parse_cursor(&params["cursor"])?;
     match source_op {
         "browse" => start_browse(params["tab"].as_str().unwrap_or("home"), uid, page, caps, mode, grid, my_lib, cookies),
-        "detail" => start_detail(params["id"].as_str().ok_or("Missing item ID.")?, uid, page, caps, mode, grid, my_lib, cookies),
         "search" => start_search(params["query"].as_str().unwrap_or_default().trim(), uid, page, caps, mode, grid, my_lib, cookies),
         _ => Err("Unknown music-source method.".into()),
     }
@@ -875,53 +937,115 @@ pub fn describe(params: &Value, settings: &Value) -> Value {
 }
 
 pub fn build_home_page(caps: Caps, playlists: Vec<Value>, albums: Vec<Value>, recent_tracks: Vec<Value>) -> Value {
-    let mut p = Page::default();
-    p.section(
-        caps.lang.text("Радио", "Radio"),
-        Layout::Rows,
-        [json!({
-            "id": "vk-recom",
-            "kind": "station",
-            "title": caps.lang.text("Рекомендации ВК (VK Микс)", "VK Recommendations (VK Mix)"),
-            "play": true,
-            "open": false,
-            "radio_cursor": "start:recom"
-        })],
-    );
+    build_home_fallback_page(caps, playlists, albums, recent_tracks, Vec::new(), None, None)
+}
+
+pub fn build_home_fallback_page(
+    caps: Caps,
+    playlists: Vec<Value>,
+    albums: Vec<Value>,
+    recent_tracks: Vec<Value>,
+    similar_tracks: Vec<Value>,
+    similar_title: Option<String>,
+    similar_link: Option<String>,
+) -> Value {
+    let mut sections = vec![ParsedSection {
+        title: caps.lang.text("VK Микс", "VK Mix").to_owned(),
+        layout: Layout::Rows,
+        items: vec![vk_mix_hero(caps)],
+        link: None,
+    }];
     if !playlists.is_empty() {
-        let title = caps.lang.text("Мои плейлисты", "My playlists");
-        if caps.links {
-            p.link("tab:library-playlists", title);
-        }
-        p.section(title, Layout::Grid, playlists);
+        sections.push(ParsedSection {
+            title: caps.lang.text("Мои плейлисты", "My playlists").to_owned(),
+            layout: Layout::Grid,
+            items: playlists,
+            link: Some("tab:library-playlists".to_owned()),
+        });
     }
+    if !similar_tracks.is_empty() {
+        sections.push(ParsedSection {
+            title: similar_title.unwrap_or_else(|| caps.lang.text("Похожие треки", "Similar tracks").to_owned()),
+            layout: Layout::Rows,
+            items: similar_tracks,
+            link: similar_link,
+        });
+    }
+    sections.push(ParsedSection {
+        title: caps.lang.text("Жанры", "Genres").to_owned(),
+        layout: Layout::Grid,
+        items: build_genre_tiles(caps, 8),
+        link: Some("list:genres".to_owned()),
+    });
+    sections.push(ParsedSection {
+        title: caps.lang.text("Настроения и занятия", "Moods & activities").to_owned(),
+        layout: Layout::Grid,
+        items: build_mood_tiles(caps, 8),
+        link: Some("list:moods".to_owned()),
+    });
     if !albums.is_empty() {
-        let title = caps.lang.text("Сохранённые альбомы", "Saved albums");
-        if caps.links {
-            p.link("tab:library-albums", title);
-        }
-        if caps.liked_sections {
-            p.liked_section(title, Layout::Grid, albums);
-        } else {
-            p.section(title, Layout::Grid, albums);
-        }
+        sections.push(ParsedSection {
+            title: caps.lang.text("Сохранённые альбомы", "Saved albums").to_owned(),
+            layout: Layout::Grid,
+            items: albums,
+            link: Some("tab:library-albums".to_owned()),
+        });
     }
     if !recent_tracks.is_empty() {
-        let title = caps.lang.text("Недавно добавленные треки", "Recently added tracks");
-        if caps.links {
-            p.link("tab:library-tracks", title);
-        }
-        if caps.liked_sections {
-            p.liked_section(title, Layout::Rows, recent_tracks);
-        } else {
-            p.section(title, Layout::Rows, recent_tracks);
-        }
+        sections.push(ParsedSection {
+            title: caps.lang.text("Недавно добавленные треки", "Recently added tracks").to_owned(),
+            layout: Layout::Rows,
+            items: recent_tracks,
+            link: Some("tab:library-tracks".to_owned()),
+        });
     }
-    let mut reply = p.finish(None);
-    if caps.action_labels {
-        reply["action_labels"] = locale::action_labels(caps.lang);
+    assemble_page(sections, caps, MAX_PAGE_SECTIONS, MAX_PAGE_ITEMS, None)
+}
+
+fn save_cat_diag_then(diag: String, next_op: &str, mut state: Value, lang: Lang) -> Reply {
+    state["op"] = json!(next_op);
+    state["lang"] = json!(lang_code(lang));
+    Ok(json!({
+        "$call": {
+            "method": "storage.set",
+            "on_error": true,
+            "params": {"area": "cache", "key": CATALOG_DIAG_KEY, "value": diag},
+            "state": state
+        }
+    }))
+}
+
+fn diag_err_code(err: &VkError) -> String {
+    match err {
+        VkError::NetworkCode(c) => c.clone(),
+        VkError::NetworkStatus(s) => format!("http_{s}"),
+        VkError::Api(c) => format!("api_{c}"),
+        VkError::AuthExpired => "auth".into(),
+        VkError::AccessDenied => "denied".into(),
+        VkError::RateLimited(_) => "rate".into(),
+        VkError::Captcha => "captcha".into(),
+        VkError::InvalidResponse => "bad_json".into(),
+        VkError::NotFound => "not_found".into(),
+        _ => "err".into(),
     }
-    reply
+}
+
+fn apply_detail_chrome(reply: &mut Value, state: &Value, caps: Caps, page: u32) {
+    if page != 0 || !caps.links {
+        return;
+    }
+    if let Some(title) = state["detail_heading"].as_str().filter(|s| !s.is_empty()) {
+        let mut h = json!({"title": title});
+        if let Some(sub) = state["detail_subtitle"].as_str().filter(|s| !s.is_empty()) {
+            h["subtitle"] = json!(sub);
+        }
+        reply["heading"] = h;
+    }
+    if let Some(id) = state["back_id"].as_str().filter(|s| !s.is_empty())
+        && let Some(title) = state["back_title"].as_str().filter(|s| !s.is_empty())
+    {
+        reply["links"] = json!([{"id": id, "title": title}]);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -934,16 +1058,18 @@ fn start_browse(tab: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, 
                 return Err("Invalid cursor.".into());
             }
             let spec = api_spec(
-                "audio.getPlaylists",
+                "catalog.getAudio",
                 vec![
                     ("owner_id".into(), uid.to_string()),
-                    ("filters".into(), "owned,followed".into()),
-                    ("count".into(), "8".into()),
-                    ("offset".into(), "0".into()),
+                    ("need_blocks".into(), "1".into()),
+                    ("extended".into(), "1".into()),
                 ],
             );
-            let st = json!({"uid": uid, "caps": caps_json(caps), "sequential": sequential, "grid_tracks": grid, "cookie_keys": cookie_keys});
-            call_vk_with_retry(spec, "home_playlists", st, caps.lang)
+            let st = json!({
+                "uid": uid, "caps": caps_json(caps), "sequential": sequential,
+                "grid_tracks": grid, "my_lib": my_lib, "cookie_keys": cookie_keys
+            });
+            call_vk_with_retry(spec, "home_catalog", st, caps.lang)
         }
         "library-tracks" => {
             let spec = api_spec(
@@ -976,6 +1102,21 @@ fn start_browse(tab: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, 
             call_vk_with_retry(spec, "playlists_page", st, caps.lang)
         }
         "explore" => {
+            if page == 0 {
+                let spec = api_spec(
+                    "catalog.getAudio",
+                    vec![
+                        ("url".into(), format!("https://vk.ru/audios{uid}?section=explore")),
+                        ("need_blocks".into(), "1".into()),
+                        ("extended".into(), "1".into()),
+                    ],
+                );
+                let st = json!({
+                    "uid": uid, "caps": caps_json(caps), "sequential": sequential,
+                    "grid_tracks": grid, "my_lib": my_lib, "cookie_keys": cookie_keys
+                });
+                return call_vk_with_retry(spec, "explore_catalog", st, caps.lang);
+            }
             let spec = api_spec(
                 "audio.getRecommendations",
                 vec![
@@ -992,6 +1133,192 @@ fn start_browse(tab: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, 
         }
         _ => Err("Unknown tab.".into()),
     }
+}
+
+fn resume_home_catalog(state: &Value, v: &Value, lang: Lang) -> Reply {
+    let resp = match unwrap_http_reply(v) {
+        Ok(r) => r,
+        Err(VkError::AuthExpired) if state["refreshed"] != true => {
+            return maybe_refresh(VkError::AuthExpired, state, lang);
+        }
+        Err(e) => {
+            let diag = format!("home=err:{}", diag_err_code(&e));
+            return save_cat_diag_then(diag, "after_cat_diag_home_fallback", state.clone(), lang);
+        }
+    };
+    let caps = Caps::from_params(&state["caps"]);
+    let allow = HostAllowlist::global();
+    let uid = state["uid"].as_i64().unwrap_or(0);
+    let mode = playback_mode(state);
+    let lib = lib_from_state(state);
+    let (parsed, summary) = parse_catalog_sections(&resp, false, caps, allow, uid, lib.as_ref(), mode);
+    let diag = summary.to_diag_string("home");
+    if parsed.len() < 2 {
+        return save_cat_diag_then(diag, "after_cat_diag_home_fallback", state.clone(), lang);
+    }
+    let mut sections = vec![ParsedSection {
+        title: caps.lang.text("VK Микс", "VK Mix").to_owned(),
+        layout: Layout::Rows,
+        items: vec![vk_mix_hero(caps)],
+        link: None,
+    }];
+    for sec in parsed {
+        if sections.len() >= MAX_PAGE_SECTIONS {
+            break;
+        }
+        sections.push(sec);
+    }
+    if !summary.has_genres && sections.len() < MAX_PAGE_SECTIONS {
+        sections.push(ParsedSection {
+            title: caps.lang.text("Жанры", "Genres").to_owned(),
+            layout: Layout::Grid,
+            items: build_genre_tiles(caps, 8),
+            link: Some("list:genres".to_owned()),
+        });
+    }
+    if !summary.has_moods && sections.len() < MAX_PAGE_SECTIONS {
+        sections.push(ParsedSection {
+            title: caps.lang.text("Настроения и занятия", "Moods & activities").to_owned(),
+            layout: Layout::Grid,
+            items: build_mood_tiles(caps, 8),
+            link: Some("list:moods".to_owned()),
+        });
+    }
+    let reply = assemble_page(sections, caps, MAX_PAGE_SECTIONS, MAX_PAGE_ITEMS, None);
+    save_cat_diag_then(diag, "after_cat_diag_reply", json!({"reply": reply}), lang)
+}
+
+fn start_home_classic_fallback(state: &Value, lang: Lang) -> Reply {
+    let uid = state["uid"].as_i64().unwrap_or(0);
+    let spec = api_spec(
+        "audio.getPlaylists",
+        vec![
+            ("owner_id".into(), uid.to_string()),
+            ("filters".into(), "owned,followed".into()),
+            ("count".into(), "8".into()),
+            ("offset".into(), "0".into()),
+        ],
+    );
+    call_vk_with_retry(spec, "home_playlists", state.clone(), lang)
+}
+
+fn resume_explore_catalog(state: &Value, v: &Value, lang: Lang) -> Reply {
+    let resp = match unwrap_http_reply(v) {
+        Ok(r) => r,
+        Err(VkError::AuthExpired) if state["refreshed"] != true => {
+            return maybe_refresh(VkError::AuthExpired, state, lang);
+        }
+        Err(e) => {
+            let diag = format!("explore=err:{}", diag_err_code(&e));
+            return save_cat_diag_then(diag, "after_cat_diag_explore_fallback", state.clone(), lang);
+        }
+    };
+    let caps = Caps::from_params(&state["caps"]);
+    let allow = HostAllowlist::global();
+    let uid = state["uid"].as_i64().unwrap_or(0);
+    let mode = playback_mode(state);
+    let lib = lib_from_state(state);
+    let (parsed, summary) = parse_catalog_sections(&resp, true, caps, allow, uid, lib.as_ref(), mode);
+    let diag = summary.to_diag_string("explore");
+    if parsed.len() < 2 {
+        return save_cat_diag_then(diag, "after_cat_diag_explore_fallback", state.clone(), lang);
+    }
+    let mut sections = parsed;
+    if !summary.has_genres && sections.len() < MAX_PAGE_SECTIONS {
+        sections.push(ParsedSection {
+            title: caps.lang.text("Жанры", "Genres").to_owned(),
+            layout: Layout::Grid,
+            items: build_genre_tiles(caps, 8),
+            link: Some("list:genres".to_owned()),
+        });
+    }
+    if !summary.has_moods && sections.len() < MAX_PAGE_SECTIONS {
+        sections.push(ParsedSection {
+            title: caps.lang.text("Настроения и занятия", "Moods & activities").to_owned(),
+            layout: Layout::Grid,
+            items: build_mood_tiles(caps, 8),
+            link: Some("list:moods".to_owned()),
+        });
+    }
+    let reply = assemble_page(sections, caps, MAX_PAGE_SECTIONS, MAX_PAGE_ITEMS, None);
+    save_cat_diag_then(diag, "after_cat_diag_reply", json!({"reply": reply}), lang)
+}
+
+fn start_explore_classic_fallback(state: &Value, lang: Lang) -> Reply {
+    let uid = state["uid"].as_i64().unwrap_or(0);
+    let spec = api_spec(
+        "audio.getRecommendations",
+        vec![("user_id".into(), uid.to_string()), ("offset".into(), "0".into()), ("count".into(), PAGE_SIZE.to_string())],
+    );
+    call_vk_with_retry(spec, "explore_fallback", state.clone(), lang)
+}
+
+fn resume_explore_fallback(state: &Value, v: &Value, lang: Lang) -> Reply {
+    let resp = match unwrap_http_reply(v) {
+        Ok(r) => r,
+        Err(e) => return maybe_refresh(e, state, lang),
+    };
+    let caps = Caps::from_params(&state["caps"]);
+    let allow = HostAllowlist::global();
+    let mode = playback_mode(state);
+    let lib = lib_from_state(state);
+    let recs: Vec<Value> = vk_rows(&resp)
+        .iter()
+        .filter_map(|x| track_item_mode(x, caps, allow, membership(x, lib.as_ref()), None, None, mode))
+        .collect();
+    Ok(build_explore_fallback(caps, recs))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_catalog_block(
+    block_id: &str,
+    cursor: Option<&str>,
+    uid: i64,
+    caps: Caps,
+    mode: PlaybackMode,
+    grid: TrackLayout,
+    my_lib: Value,
+    cookie_keys: Value,
+) -> Reply {
+    if !valid_catalog_id(block_id) {
+        return Err("Invalid catalog block ID.".into());
+    }
+    let mut params = vec![("block_id".into(), block_id.to_owned()), ("count".into(), PAGE_SIZE.to_string())];
+    if let Some(c) = cursor {
+        params.push(("start_from".into(), c.to_owned()));
+    }
+    let st = json!({
+        "uid": uid, "block_id": block_id, "caps": caps_json(caps),
+        "sequential": mode.to_state_value(), "grid_tracks": grid.to_state_value(),
+        "my_lib": my_lib, "cookie_keys": cookie_keys
+    });
+    call_vk_with_retry(api_spec("catalog.getBlockItems", params), "catalog_block", st, caps.lang)
+}
+
+fn resume_catalog_block(state: &Value, v: &Value, lang: Lang) -> Reply {
+    let resp = match unwrap_http_reply(v) {
+        Ok(r) => r,
+        Err(e) => return maybe_refresh(e, state, lang),
+    };
+    let caps = Caps::from_params(&state["caps"]);
+    let allow = HostAllowlist::global();
+    let uid = state["uid"].as_i64().unwrap_or(0);
+    let mode = playback_mode(state);
+    let lib = lib_from_state(state);
+    let (mut reply, all_tracks) = parse_block_items_page(
+        &resp,
+        caps.lang.text("Подборка", "Collection"),
+        caps,
+        allow,
+        uid,
+        lib.as_ref(),
+        mode,
+        ("tab:explore", locale::back_explore(caps.lang)),
+    );
+    if all_tracks {
+        apply_track_layout(&mut reply, grid_tracks(state), caps, true);
+    }
+    Ok(reply)
 }
 
 fn caps_json(caps: Caps) -> Value {
@@ -1068,22 +1395,63 @@ fn resume_home_albums(state: &Value, v: &Value, lang: Lang) -> Reply {
     call_vk_with_retry(spec, "home_tracks", next, lang)
 }
 
-fn resume_home_tracks(state: &Value, v: &Value, _lang: Lang) -> Reply {
+fn resume_home_tracks(state: &Value, v: &Value, lang: Lang) -> Reply {
     let caps = Caps::from_params(&state["caps"]);
     let allow = HostAllowlist::global();
     let mode = playback_mode(state);
-    let tracks = unwrap_http_reply(v)
+    let rows = unwrap_http_reply(v).ok();
+    let raw_rows = rows.as_ref().map(vk_rows).unwrap_or_default();
+    let tracks: Vec<Value> = raw_rows
+        .iter()
+        .filter_map(|x| track_item_mode(x, caps, allow, Some(true), None, None, mode))
+        .collect();
+    let playlists = state["playlists"].as_array().cloned().unwrap_or_default();
+    let albums = state["albums"].as_array().cloned().unwrap_or_default();
+    if let Some(seed_raw) = raw_rows.first()
+        && let Some(tid) = mapping::track_id_from_value(seed_raw)
+    {
+        let pair = format!("{}_{}", tid.owner_id, tid.id);
+        let seed_title = mapping::track_title(seed_raw);
+        let title = if caps.lang.is_ru() {
+            format!("Похоже на {seed_title}")
+        } else {
+            format!("Similar to {seed_title}")
+        };
+        let next = json!({
+            "uid": state["uid"], "caps": state["caps"], "sequential": state["sequential"],
+            "my_lib": state["my_lib"], "playlists": playlists, "albums": albums,
+            "tracks": tracks, "similar_title": title.chars().take(64).collect::<String>(),
+            "similar_link": format!("similar:{pair}"), "cookie_keys": state["cookie_keys"]
+        });
+        let spec = api_spec(
+            "audio.getRecommendations",
+            vec![("target_audio".into(), pair), ("offset".into(), "0".into()), ("count".into(), "8".into())],
+        );
+        return call_vk_with_retry(spec, "home_similar", next, lang);
+    }
+    Ok(build_home_fallback_page(caps, playlists, albums, tracks, Vec::new(), None, None))
+}
+
+fn resume_home_similar(state: &Value, v: &Value, _lang: Lang) -> Reply {
+    let caps = Caps::from_params(&state["caps"]);
+    let allow = HostAllowlist::global();
+    let mode = playback_mode(state);
+    let lib = lib_from_state(state);
+    let similar: Vec<Value> = unwrap_http_reply(v)
         .ok()
         .map(|resp| {
             vk_rows(&resp)
                 .iter()
-                .filter_map(|x| track_item_mode(x, caps, allow, Some(true), None, None, mode))
-                .collect::<Vec<_>>()
+                .filter_map(|x| track_item_mode(x, caps, allow, membership(x, lib.as_ref()), None, None, mode))
+                .collect()
         })
         .unwrap_or_default();
     let playlists = state["playlists"].as_array().cloned().unwrap_or_default();
     let albums = state["albums"].as_array().cloned().unwrap_or_default();
-    Ok(build_home_page(caps, playlists, albums, tracks))
+    let tracks = state["tracks"].as_array().cloned().unwrap_or_default();
+    let sim_title = state["similar_title"].as_str().map(str::to_owned);
+    let sim_link = state["similar_link"].as_str().map(str::to_owned);
+    Ok(build_home_fallback_page(caps, playlists, albums, tracks, similar, sim_title, sim_link))
 }
 
 fn resume_tracks_page(state: &Value, v: &Value, lang: Lang) -> Reply {
@@ -1109,6 +1477,7 @@ fn resume_tracks_page(state: &Value, v: &Value, lang: Lang) -> Reply {
     let more = !rows.is_empty() && u64::from(page.saturating_add(1).saturating_mul(PAGE_SIZE)) < total;
     let mut reply = json!({"items": items, "next_cursor": more.then(|| (page + 1).to_string())});
     apply_track_layout(&mut reply, grid_tracks(state), caps, true);
+    apply_detail_chrome(&mut reply, state, caps, page);
     if all_liked && caps.liked_collection {
         reply["liked_collection"] = json!(true);
     }
@@ -1145,6 +1514,7 @@ fn resume_playlists_page(state: &Value, v: &Value, lang: Lang) -> Reply {
     let items: Vec<Value> = rows.iter().filter_map(|x| playlist_item(x, caps, allow, force_album, Some(uid))).collect();
     let more = !rows.is_empty() && u64::from(page.saturating_add(1).saturating_mul(PAGE_SIZE)) < total;
     let mut reply = json!({"items": items, "layout": "grid", "next_cursor": more.then(|| (page + 1).to_string())});
+    apply_detail_chrome(&mut reply, state, caps, page);
     if force_album == Some(true) && caps.liked_collection {
         reply["liked_collection"] = json!(true);
     }
@@ -1172,6 +1542,7 @@ fn resume_recs_page(state: &Value, v: &Value, lang: Lang) -> Reply {
     let more = rows.len() >= PAGE_SIZE as usize;
     let mut reply = json!({"items": items, "next_cursor": more.then(|| (page + 1).to_string())});
     apply_track_layout(&mut reply, grid_tracks(state), caps, true);
+    apply_detail_chrome(&mut reply, state, caps, page);
     if caps.action_labels {
         reply["action_labels"] = locale::action_labels(caps.lang);
     }
@@ -1184,9 +1555,96 @@ fn start_detail(id: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, g
     if let Some(tab) = id.strip_prefix("tab:") {
         return start_browse(tab, uid, page, caps, mode, grid, my_lib, cookie_keys);
     }
+    if id == "list:genres" {
+        let mut reply = json!({
+            "items": build_genre_tiles(caps, 30),
+            "layout": "grid",
+            "next_cursor": null
+        });
+        if caps.links {
+            reply["heading"] = json!({"title": caps.lang.text("Жанры", "Genres")});
+            reply["links"] = json!([{"id": "tab:explore", "title": locale::back_explore(caps.lang)}]);
+        }
+        if caps.action_labels {
+            reply["action_labels"] = locale::action_labels(caps.lang);
+        }
+        return Ok(reply);
+    }
+    if id == "list:moods" {
+        let mut reply = json!({
+            "items": build_mood_tiles(caps, 20),
+            "layout": "grid",
+            "next_cursor": null
+        });
+        if caps.links {
+            reply["heading"] = json!({"title": caps.lang.text("Настроения и занятия", "Moods & activities")});
+            reply["links"] = json!([{"id": "tab:home", "title": locale::back_home(caps.lang)}]);
+        }
+        if caps.action_labels {
+            reply["action_labels"] = locale::action_labels(caps.lang);
+        }
+        return Ok(reply);
+    }
+    if id == "recs:all" {
+        let spec = api_spec(
+            "audio.getRecommendations",
+            vec![
+                ("user_id".into(), uid.to_string()),
+                ("offset".into(), page.saturating_mul(PAGE_SIZE).to_string()),
+                ("count".into(), PAGE_SIZE.to_string()),
+            ],
+        );
+        let st = json!({
+            "uid": uid, "page": page, "caps": caps_json(caps), "sequential": sequential,
+            "grid_tracks": grid.to_state_value(), "my_lib": my_lib, "cookie_keys": cookie_keys,
+            "detail_heading": caps.lang.text("Рекомендованные треки", "Recommended tracks"),
+            "back_id": "tab:explore", "back_title": locale::back_explore(caps.lang)
+        });
+        return call_vk_with_retry(spec, "recs_page", st, caps.lang);
+    }
+    if let Some(genre_str) = id.strip_prefix("genre:") {
+        let gid = genre_str.parse::<u64>().ok().filter(|n| locale::genre_name(*n, caps.lang).is_some()).ok_or("Unknown genre.")?;
+        let title = locale::genre_name(gid, caps.lang).unwrap_or_default();
+        let spec = api_spec(
+            "audio.getPopular",
+            vec![
+                ("genre_id".into(), gid.to_string()),
+                ("offset".into(), page.saturating_mul(PAGE_SIZE).to_string()),
+                ("count".into(), PAGE_SIZE.to_string()),
+            ],
+        );
+        let st = json!({
+            "uid": uid, "page": page, "all_liked": false, "caps": caps_json(caps),
+            "sequential": sequential, "grid_tracks": grid.to_state_value(),
+            "my_lib": my_lib, "cookie_keys": cookie_keys,
+            "detail_heading": title,
+            "detail_subtitle": caps.lang.text("Популярное по жанру", "Popular in genre"),
+            "back_id": "list:genres", "back_title": caps.lang.text("← Жанры", "← Genres")
+        });
+        return call_vk_with_retry(spec, "tracks_page", st, caps.lang);
+    }
+    if let Some(seed_str) = id.strip_prefix("similar:") {
+        let tid = VkTrackId::parse_vk_pair(seed_str).ok_or("Invalid similar track seed.")?;
+        let pair = format!("{}_{}", tid.owner_id, tid.id);
+        let spec = api_spec(
+            "audio.getRecommendations",
+            vec![
+                ("target_audio".into(), pair),
+                ("offset".into(), page.saturating_mul(PAGE_SIZE).to_string()),
+                ("count".into(), PAGE_SIZE.to_string()),
+            ],
+        );
+        let st = json!({
+            "uid": uid, "page": page, "caps": caps_json(caps), "sequential": sequential,
+            "grid_tracks": grid.to_state_value(), "my_lib": my_lib, "cookie_keys": cookie_keys,
+            "detail_heading": caps.lang.text("Похожие треки", "Similar tracks"),
+            "back_id": "tab:home", "back_title": locale::back_home(caps.lang)
+        });
+        return call_vk_with_retry(spec, "recs_page", st, caps.lang);
+    }
     if let Some(rest) = id.strip_prefix("find:") {
         let (kind, term) = rest.split_once(':').ok_or("Invalid search link.")?;
-        return start_search_kind(kind, term, uid, page, caps, mode, grid, my_lib, cookie_keys);
+        return start_search_kind(kind, term, uid, page, caps, mode, grid, my_lib, cookie_keys, true);
     }
     let grid = grid.to_state_value();
     if let Some(artist_id) = id.strip_prefix("songs:").filter(|s| valid_artist_id(s)) {
@@ -1200,7 +1658,9 @@ fn start_detail(id: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, g
         );
         let st = json!({
             "uid": uid, "page": page, "all_liked": false, "caps": caps_json(caps),
-            "sequential": sequential, "grid_tracks": grid, "my_lib": my_lib, "cookie_keys": cookie_keys
+            "sequential": sequential, "grid_tracks": grid, "my_lib": my_lib, "cookie_keys": cookie_keys,
+            "detail_heading": caps.lang.text("Треки исполнителя", "Artist tracks"),
+            "back_id": format!("artist:{artist_id}"), "back_title": locale::back_artist(caps.lang)
         });
         return call_vk_with_retry(spec, "tracks_page", st, caps.lang);
     }
@@ -1213,7 +1673,11 @@ fn start_detail(id: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, g
                 ("count".into(), PAGE_SIZE.to_string()),
             ],
         );
-        let st = json!({"uid": uid, "page": page, "force_album": true, "caps": caps_json(caps), "cookie_keys": cookie_keys});
+        let st = json!({
+            "uid": uid, "page": page, "force_album": true, "caps": caps_json(caps), "cookie_keys": cookie_keys,
+            "detail_heading": caps.lang.text("Релизы исполнителя", "Artist releases"),
+            "back_id": format!("artist:{artist_id}"), "back_title": locale::back_artist(caps.lang)
+        });
         return call_vk_with_retry(spec, "playlists_page", st, caps.lang);
     }
     if let Some(owner_str) = id.strip_prefix("owner:") {
@@ -1226,9 +1690,15 @@ fn start_detail(id: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, g
                 ("count".into(), PAGE_SIZE.to_string()),
             ],
         );
+        let heading = if owner_id == uid {
+            caps.lang.text("Мои треки", "My tracks")
+        } else {
+            caps.lang.text("Треки пользователя", "User tracks")
+        };
         let st = json!({
             "uid": uid, "page": page, "all_liked": owner_id == uid, "caps": caps_json(caps),
-            "sequential": sequential, "grid_tracks": grid, "my_lib": my_lib, "cookie_keys": cookie_keys
+            "sequential": sequential, "grid_tracks": grid, "my_lib": my_lib, "cookie_keys": cookie_keys,
+            "detail_heading": heading, "back_id": "tab:home", "back_title": locale::back_home(caps.lang)
         });
         return call_vk_with_retry(spec, "tracks_page", st, caps.lang);
     }
@@ -1291,7 +1761,7 @@ fn resume_pl_tracks(state: &Value, v: &Value, lang: Lang) -> Reply {
     };
     let mut params = vec![
         ("owner_id".into(), state["owner_id"].as_i64().unwrap_or(0).to_string()),
-        ("playlist_id".into(), state["playlist_id"].as_u64().unwrap_or(0).to_string()),
+        ("playlist_id".into(), state["playlist_id"].as_i64().unwrap_or(0).to_string()),
     ];
     if let Some(k) = state["access_key"].as_str() {
         params.push(("access_key".into(), k.to_owned()));
@@ -1363,23 +1833,31 @@ pub fn format_playlist_reply(state: &Value, tracks_resp: &Value, meta: Option<&V
     let more = !rows.is_empty() && u64::from(page.saturating_add(1).saturating_mul(PAGE_SIZE)) < total;
     let mut reply = json!({"items": items, "next_cursor": more.then(|| (page + 1).to_string())});
     apply_track_layout(&mut reply, grid_tracks(state), caps, !is_album);
-    if page == 0
-        && caps.links
-        && let Some(obj) = pl_obj
-        && let Some(item) = playlist_item(obj, caps, allow, Some(is_album), Some(uid))
-    {
-        let mut heading = json!({"title": item["title"]});
-        if item["subtitle"].is_string() {
-            heading["subtitle"] = item["subtitle"].clone();
-        }
-        if item["artwork"].is_string() {
-            heading["artwork"] = item["artwork"].clone();
-        }
-        reply["heading"] = heading;
-        if caps.subject {
-            let mut subj = item;
-            subj["open"] = json!(false);
-            reply["subject"] = subj;
+    if page == 0 && caps.links {
+        reply["links"] = json!([{"id": "tab:home", "title": locale::back_home(caps.lang)}]);
+        if let Some(obj) = pl_obj
+            && let Some(item) = playlist_item(obj, caps, allow, Some(is_album), Some(uid))
+        {
+            let mut heading = json!({"title": item["title"]});
+            if item["subtitle"].is_string() {
+                heading["subtitle"] = item["subtitle"].clone();
+            }
+            if item["artwork"].is_string() {
+                heading["artwork"] = item["artwork"].clone();
+            }
+            reply["heading"] = heading;
+            if caps.subject {
+                let mut subj = item;
+                subj["open"] = json!(false);
+                reply["subject"] = subj;
+            }
+        } else {
+            let fallback = if is_album {
+                caps.lang.text("Альбом", "Album")
+            } else {
+                caps.lang.text("Плейлист", "Playlist")
+            };
+            reply["heading"] = json!({"title": fallback});
         }
     }
     if caps.action_labels {
@@ -1427,6 +1905,9 @@ fn resume_artist_top_albums(state: &Value, v: &Value, _lang: Lang) -> Reply {
     let mode = playback_mode(state);
     let lib = lib_from_state(state);
     let mut p = Page::default();
+    if caps.links {
+        p.link("tab:home", locale::back_home(caps.lang));
+    }
     let raw = &state["artist_data"];
     let a = if raw["artist"].is_object() { &raw["artist"] } else { raw };
     if let Some(mut item) = artist_item(a, allow)
@@ -1498,6 +1979,7 @@ fn resume_track_similar(state: &Value, v: &Value, _lang: Lang) -> Reply {
     let item = state["subject_item"].clone();
     let mut p = Page::default();
     if caps.links {
+        p.link("tab:home", locale::back_home(caps.lang));
         p.heading(item["title"].as_str().unwrap_or_default(), item["subtitle"].as_str(), item["artwork"].as_str());
         if let Some(alb_id) = item["album_id"].as_str() {
             p.link(alb_id, caps.lang.text("Открыть альбом", "Open album"));
@@ -1561,7 +2043,7 @@ fn start_search(query: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode
     if let Some((prefix, rest)) = query.split_once(':')
         && prefixes.contains(&format!("{prefix}:").as_str())
     {
-        return start_search_kind(prefix, rest.trim(), uid, page, caps, mode, grid, my_lib, cookie_keys);
+        return start_search_kind(prefix, rest.trim(), uid, page, caps, mode, grid, my_lib, cookie_keys, false);
     }
     if caps.links && page == 0 {
         let spec = api_spec(
@@ -1579,7 +2061,7 @@ fn start_search(query: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode
         });
         return call_vk_with_retry(spec, "mixed_tracks", st, caps.lang);
     }
-    start_search_kind("track", query, uid, page, caps, mode, grid, my_lib, cookie_keys)
+    start_search_kind("track", query, uid, page, caps, mode, grid, my_lib, cookie_keys, false)
 }
 
 fn resume_coll_playlists(state: &Value, v: &Value, lang: Lang) -> Reply {
@@ -1699,11 +2181,11 @@ fn finish_mixed(groups: &Value, query: &str, caps: Caps) -> Value {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn start_search_kind(kind: &str, term: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, grid: TrackLayout, my_lib: Value, cookie_keys: Value) -> Reply {
+fn start_search_kind(kind: &str, term: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, grid: TrackLayout, my_lib: Value, cookie_keys: Value, is_detail: bool) -> Reply {
     let sequential = mode.to_state_value();
     if term.is_empty() {
         let mut reply = json!({"items": [], "next_cursor": null});
-        if caps.categories {
+        if caps.categories && !is_detail {
             reply["categories"] = locale::categories(caps.lang);
             reply["selected_category"] = json!(format!("{kind}:"));
         }
@@ -1726,10 +2208,19 @@ fn start_search_kind(kind: &str, term: &str, uid: i64, page: u32, caps: Caps, mo
         "lyrics" => params.push(("lyrics".into(), "1".into())),
         _ => (),
     }
-    let st = json!({
-        "uid": uid, "kind": kind, "grid": is_grid, "page": page,
+    let mut st = json!({
+        "uid": uid, "kind": kind, "grid": is_grid, "page": page, "is_detail": is_detail,
         "caps": caps_json(caps), "sequential": sequential, "my_lib": my_lib, "cookie_keys": cookie_keys
     });
+    if is_detail {
+        let title: String = format!("{}: {term}", locale::search_category_label(kind, caps.lang))
+            .chars()
+            .take(64)
+            .collect();
+        st["detail_heading"] = json!(title);
+        st["back_id"] = json!("tab:home");
+        st["back_title"] = json!(locale::back_home(caps.lang));
+    }
     call_vk_with_retry(api_spec(method, params), "search_kind_done", st, caps.lang)
 }
 
@@ -1743,6 +2234,7 @@ fn resume_search_kind(state: &Value, v: &Value, lang: Lang) -> Reply {
     let uid = state["uid"].as_i64().unwrap_or(0);
     let kind = state["kind"].as_str().unwrap_or("track");
     let page = state["page"].as_u64().unwrap_or(0) as u32;
+    let is_detail = state["is_detail"] == true;
     let mode = playback_mode(state);
     let lib = lib_from_state(state);
     let total = resp["count"].as_u64().unwrap_or(0);
@@ -1759,7 +2251,9 @@ fn resume_search_kind(state: &Value, v: &Value, lang: Lang) -> Reply {
     let more = !rows.is_empty() && u64::from(page.saturating_add(1).saturating_mul(PAGE_SIZE)) < total;
     let mut reply = json!({"items": items, "next_cursor": more.then(|| (page + 1).to_string())});
     apply_track_layout(&mut reply, TrackLayout::from_value(&state["grid"]), caps, matches!(kind, "track" | "lyrics"));
-    if caps.categories {
+    if is_detail {
+        apply_detail_chrome(&mut reply, state, caps, page);
+    } else if caps.categories {
         reply["categories"] = locale::categories(caps.lang);
         reply["selected_category"] = json!(format!("{kind}:"));
     }
@@ -2073,8 +2567,13 @@ pub(crate) fn collect_radio_items_mode(
     (items, consumed)
 }
 
+enum RadioKind {
+    Recom { seed: Option<String> },
+    Mix { mix_id: String },
+}
+
 struct RadioCursor {
-    seed: Option<String>,
+    kind: RadioKind,
     offset: u32,
     fetch_count: u32,
     emit_limit: usize,
@@ -2083,9 +2582,42 @@ struct RadioCursor {
 }
 
 fn parse_radio_cursor(cursor: &str) -> Result<RadioCursor, String> {
+    if let Some(mix_id) = cursor.strip_prefix("start:mix:") {
+        if !valid_mix_id(mix_id) {
+            return Err("Invalid mix ID.".into());
+        }
+        return Ok(RadioCursor {
+            kind: RadioKind::Mix { mix_id: mix_id.to_owned() },
+            offset: 0,
+            fetch_count: RADIO_FETCH_COUNT,
+            emit_limit: 1,
+            next_base: format!("mix:{mix_id}"),
+            mode: None,
+        });
+    }
+    if let Some(rest) = cursor.strip_prefix("mix:") {
+        let (body, mode) = match rest.rsplit_once(':') {
+            Some((b, "r")) => (b, Some(false)),
+            Some((b, "s")) => (b, Some(true)),
+            _ => (rest, None),
+        };
+        let (mix_id, off_s) = body.rsplit_once(':').ok_or("Invalid mix cursor.")?;
+        if !valid_mix_id(mix_id) {
+            return Err("Invalid mix ID.".into());
+        }
+        let offset = off_s.parse::<u32>().map_err(|_| "Invalid mix cursor.")?;
+        return Ok(RadioCursor {
+            kind: RadioKind::Mix { mix_id: mix_id.to_owned() },
+            offset,
+            fetch_count: RADIO_FETCH_COUNT,
+            emit_limit: RADIO_MAX_EMIT,
+            next_base: format!("mix:{mix_id}"),
+            mode,
+        });
+    }
     if cursor == "start:recom" {
         return Ok(RadioCursor {
-            seed: None,
+            kind: RadioKind::Recom { seed: None },
             offset: 0,
             fetch_count: RADIO_FETCH_COUNT,
             emit_limit: 1,
@@ -2101,7 +2633,7 @@ fn parse_radio_cursor(cursor: &str) -> Result<RadioCursor, String> {
         };
         let offset = off_s.parse::<u32>().map_err(|_| "Invalid radio cursor.")?;
         return Ok(RadioCursor {
-            seed: None,
+            kind: RadioKind::Recom { seed: None },
             offset,
             fetch_count: RADIO_FETCH_COUNT,
             emit_limit: RADIO_MAX_EMIT,
@@ -2115,7 +2647,7 @@ fn parse_radio_cursor(cursor: &str) -> Result<RadioCursor, String> {
             .ok_or("Invalid radio seed.")?;
         let pair = format!("{}_{}", tid.owner_id, tid.id);
         return Ok(RadioCursor {
-            seed: Some(pair.clone()),
+            kind: RadioKind::Recom { seed: Some(pair.clone()) },
             offset: 0,
             fetch_count: RADIO_FETCH_COUNT,
             emit_limit: 1,
@@ -2134,7 +2666,7 @@ fn parse_radio_cursor(cursor: &str) -> Result<RadioCursor, String> {
         let offset = off_s.parse::<u32>().map_err(|_| "Invalid radio cursor.")?;
         let pair = format!("{}_{}", tid.owner_id, tid.id);
         return Ok(RadioCursor {
-            seed: Some(pair.clone()),
+            kind: RadioKind::Recom { seed: Some(pair.clone()) },
             offset,
             fetch_count: RADIO_FETCH_COUNT,
             emit_limit: RADIO_MAX_EMIT,
@@ -2149,18 +2681,80 @@ fn start_radio(params: &Value, mode: PlaybackMode, cookie_keys: Value) -> Reply 
     let sequential = mode.to_state_value();
     let caps = Caps::from_params(params);
     let cursor = params["cursor"].as_str().ok_or("Missing radio cursor.")?;
-    let RadioCursor { seed, offset, fetch_count, emit_limit, next_base, mode } = parse_radio_cursor(cursor)?;
-    let mut vk_params = vec![("offset".into(), offset.to_string()), ("count".into(), fetch_count.to_string())];
-    if let Some(s) = seed {
-        vk_params.push(("target_audio".into(), s));
-    }
+    let RadioCursor { kind, offset, fetch_count, emit_limit, next_base, mode: cursor_mode } = parse_radio_cursor(cursor)?;
     let st = json!({
         "is_start": cursor.starts_with("start:"),
         "is_recom_start": cursor == "start:recom",
         "offset": offset, "fetch_count": fetch_count, "emit_limit": emit_limit, "next_base": next_base,
-        "cursor_mode": mode, "caps": caps_json(caps), "sequential": sequential, "cookie_keys": cookie_keys
+        "cursor_mode": cursor_mode, "caps": caps_json(caps), "sequential": sequential, "cookie_keys": cookie_keys
     });
-    call_vk_with_retry(api_spec("audio.getRecommendations", vk_params), "radio_done", st, caps.lang)
+    match kind {
+        RadioKind::Recom { seed } => {
+            let mut vk_params = vec![("offset".into(), offset.to_string()), ("count".into(), fetch_count.to_string())];
+            if let Some(s) = seed {
+                vk_params.push(("target_audio".into(), s));
+            }
+            call_vk_with_retry(api_spec("audio.getRecommendations", vk_params), "radio_done", st, caps.lang)
+        }
+        RadioKind::Mix { mix_id } => {
+            let mut vk_params = vec![("count".into(), fetch_count.to_string())];
+            if let Some((group, opt, _, _)) = locale::mood_option(&mix_id) {
+                vk_params.push(("mix_id".into(), "general".into()));
+                vk_params.push(("options".into(), json!({ group: [opt] }).to_string()));
+            } else {
+                vk_params.push(("mix_id".into(), mix_id));
+            }
+            call_vk_with_retry(api_spec("audio.getStreamMixAudios", vk_params), "radio_mix_done", st, caps.lang)
+        }
+    }
+}
+
+fn resume_radio_mix(state: &Value, v: &Value, lang: Lang) -> Reply {
+    let resp = match unwrap_http_reply(v) {
+        Ok(r) => r,
+        Err(VkError::AuthExpired) if state["refreshed"] != true => {
+            return maybe_refresh(VkError::AuthExpired, state, lang);
+        }
+        Err(e) => {
+            let offset = state["offset"].as_u64().unwrap_or(0);
+            let fetch_count = state["fetch_count"].as_u64().unwrap_or(RADIO_FETCH_COUNT as u64);
+            let diag = format!("mix=err:{}", diag_err_code(&e));
+            let mut next = state.clone();
+            next["mix_diag"] = json!(diag);
+            let spec = api_spec(
+                "audio.getRecommendations",
+                vec![("offset".into(), offset.to_string()), ("count".into(), fetch_count.to_string())],
+            );
+            return call_vk_with_retry(spec, "radio_mix_fallback", next, lang);
+        }
+    };
+    let caps = Caps::from_params(&state["caps"]);
+    let rows = vk_rows(&resp);
+    if rows.is_empty() && state["is_start"] == true {
+        let spec = api_spec(
+            "audio.getRecommendations",
+            vec![("offset".into(), "0".into()), ("count".into(), RADIO_FETCH_COUNT.to_string())],
+        );
+        let mut next = state.clone();
+        next["mix_diag"] = json!("mix=empty");
+        return call_vk_with_retry(spec, "radio_mix_fallback", next, lang);
+    }
+    let next_base = state["next_base"].as_str().unwrap_or("recom");
+    finish_radio_reply(state, rows, caps, lang, next_base, state["cursor_mode"].as_bool())
+}
+
+fn resume_radio_mix_fallback(state: &Value, v: &Value, lang: Lang) -> Reply {
+    let resp = match unwrap_http_reply(v) {
+        Ok(r) => r,
+        Err(e) => return Err(e.message(lang)),
+    };
+    let caps = Caps::from_params(&state["caps"]);
+    let rows = vk_rows(&resp);
+    let reply = finish_radio_reply(state, rows, caps, lang, "recom", None)?;
+    if let Some(diag) = state["mix_diag"].as_str() {
+        return save_cat_diag_then(diag.to_owned(), "after_cat_diag_reply", json!({"reply": reply}), lang);
+    }
+    Ok(reply)
 }
 
 fn finish_radio_reply(
