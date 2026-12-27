@@ -2,7 +2,7 @@
 //! (`catalog.getAudio`, `catalog.getSection`, `catalog.getBlockItems`),
 //! curated genres, verified mood mixes, and grouped Explore/Home fallbacks.
 
-use crate::locale::{CURATED_GENRE_IDS, CURATED_MOODS, Lang, action_labels, genre_name};
+use crate::locale::{CURATED_GENRE_IDS, CURATED_MOODS, action_labels, genre_name};
 use crate::mapping::{
     Caps, HostAllowlist, artist_item, artist_names, clean, extract_artwork, mix_station_item, playlist_item,
     valid_catalog_id,
@@ -16,7 +16,7 @@ pub const MAX_PAGE_SECTIONS: usize = 10;
 pub const MAX_PAGE_ITEMS: usize = 95;
 pub const MAX_PAGE_LINKS: usize = 8;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ParsedSection {
     pub title: String,
     pub layout: Layout,
