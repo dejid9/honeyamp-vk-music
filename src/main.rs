@@ -188,8 +188,49 @@ fn cookie_keys_from_state(state: &Value) -> Vec<String> {
     extract_cookie_keys(&state["cookie_keys"])
 }
 
-fn playback_sequential(state: &Value) -> bool {
-    state["sequential"].as_bool().unwrap_or(true)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlaybackMode {
+    Sequential,
+    Auto,
+    Seekable,
+}
+
+impl PlaybackMode {
+    fn from_setting(val: &Value) -> Self {
+        match val.as_str() {
+            Some("auto") => Self::Auto,
+            Some("seekable") => Self::Seekable,
+            _ => Self::Sequential,
+        }
+    }
+
+    fn from_state(state: &Value) -> Self {
+        match &state["sequential"] {
+            Value::String(s) if s == "auto" => Self::Auto,
+            Value::Bool(false) => Self::Seekable,
+            _ => Self::Sequential,
+        }
+    }
+
+    fn to_state_value(self) -> Value {
+        match self {
+            Self::Sequential => json!(true),
+            Self::Auto => json!("auto"),
+            Self::Seekable => json!(false),
+        }
+    }
+
+    fn is_track_sequential(self, raw: &Value) -> bool {
+        match self {
+            Self::Sequential => true,
+            Self::Seekable => false,
+            Self::Auto => !mapping::is_likely_seekable_track(raw),
+        }
+    }
+}
+
+fn playback_mode(state: &Value) -> PlaybackMode {
+    PlaybackMode::from_state(state)
 }
 
 fn grid_tracks(state: &Value) -> bool {
@@ -203,11 +244,19 @@ fn track_item_mode(
     liked: Option<bool>,
     position: Option<u16>,
     album_override: Option<AlbumOverride<'_>>,
-    sequential: bool,
+    mode: PlaybackMode,
 ) -> Option<Value> {
     // With `honeyamp.playback: "1.2.0"`, always include `queue_metadata` so clicking a track
     // in a playlist or My Music queues immediately without resolving all 40 tracks up front.
-    track_item_inner(track, caps, allow, liked, position, album_override, sequential, true)
+    let sequential = mode.is_track_sequential(track);
+    let mut item = track_item_inner(track, caps, allow, liked, position, album_override, sequential, true)?;
+    if mode == PlaybackMode::Auto
+        && item["play"] == true
+        && let Some(tid) = mapping::track_id_from_value(track)
+    {
+        item["id"] = json!(tid.to_radio_item_id(sequential));
+    }
+    Some(item)
 }
 
 fn resume(v: &Value) -> Reply {
@@ -479,13 +528,13 @@ fn after_settings(source_op: &Value, params: &Value, settings: &Value) -> Reply 
     if op == "describe" {
         return Ok(describe(params, settings));
     }
-    let sequential = settings["playback-mode"].as_str() != Some("seekable");
+    let mode = PlaybackMode::from_setting(&settings["playback-mode"]);
     let grid = settings["playlist-layout"].as_str() == Some("grid");
     let next = json!({
         "op": "after_status",
         "source_op": op,
         "params": params,
-        "sequential": sequential,
+        "sequential": mode.to_state_value(),
         "grid_tracks": grid,
         "lang": lang_code(caps.lang)
     });
@@ -530,9 +579,9 @@ fn after_auth_ready(state: &Value, lang: Lang) -> Reply {
         "action_like" | "action_unlike" => {
             start_like(&state["selection"], op == "action_like", cookie_keys, lang)
         }
-        "metadata" => start_metadata(&state["params"], playback_sequential(state), cookie_keys),
-        "resolve" => start_resolve(&state["params"], playback_sequential(state), cookie_keys),
-        "radio" => start_radio(&state["params"], playback_sequential(state), cookie_keys),
+        "metadata" => start_metadata(&state["params"], playback_mode(state), cookie_keys),
+        "resolve" => start_resolve(&state["params"], playback_mode(state), cookie_keys),
+        "radio" => start_radio(&state["params"], playback_mode(state), cookie_keys),
         "browse" | "detail" | "search" => {
             if let Some(uid) = state["uid"].as_i64().filter(|n| *n > 0) {
                 let mut next = state.clone();
@@ -737,15 +786,15 @@ fn dispatch_after_cache(state: &Value) -> Reply {
     let caps = Caps::from_params(params);
     let uid = state["uid"].as_i64().ok_or("Missing user ID.")?;
     let page = parse_cursor(&params["cursor"])?;
-    let sequential = playback_sequential(state);
+    let mode = playback_mode(state);
     let grid = grid_tracks(state);
     let my_lib = state["my_lib"].clone();
     let cookies = state["cookie_keys"].clone();
 
     match source_op {
-        "browse" => start_browse(params["tab"].as_str().unwrap_or("home"), uid, page, caps, sequential, grid, my_lib, cookies),
-        "detail" => start_detail(params["id"].as_str().ok_or("Missing item ID.")?, uid, page, caps, sequential, grid, my_lib, cookies),
-        "search" => start_search(params["query"].as_str().unwrap_or_default().trim(), uid, page, caps, sequential, grid, my_lib, cookies),
+        "browse" => start_browse(params["tab"].as_str().unwrap_or("home"), uid, page, caps, mode, grid, my_lib, cookies),
+        "detail" => start_detail(params["id"].as_str().ok_or("Missing item ID.")?, uid, page, caps, mode, grid, my_lib, cookies),
+        "search" => start_search(params["query"].as_str().unwrap_or_default().trim(), uid, page, caps, mode, grid, my_lib, cookies),
         _ => Err("Unknown music-source method.".into()),
     }
 }
@@ -833,7 +882,8 @@ pub fn build_home_page(caps: Caps, playlists: Vec<Value>, albums: Vec<Value>, re
 }
 
 #[allow(clippy::too_many_arguments)]
-fn start_browse(tab: &str, uid: i64, page: u32, caps: Caps, sequential: bool, grid: bool, my_lib: Value, cookie_keys: Value) -> Reply {
+fn start_browse(tab: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, grid: bool, my_lib: Value, cookie_keys: Value) -> Reply {
+    let sequential = mode.to_state_value();
     match tab {
         "home" => {
             if page != 0 {
@@ -976,13 +1026,13 @@ fn resume_home_albums(state: &Value, v: &Value, lang: Lang) -> Reply {
 fn resume_home_tracks(state: &Value, v: &Value, _lang: Lang) -> Reply {
     let caps = Caps::from_params(&state["caps"]);
     let allow = HostAllowlist::global();
-    let sequential = playback_sequential(state);
+    let mode = playback_mode(state);
     let tracks = unwrap_http_reply(v)
         .ok()
         .map(|resp| {
             vk_rows(&resp)
                 .iter()
-                .filter_map(|x| track_item_mode(x, caps, allow, Some(true), None, None, sequential))
+                .filter_map(|x| track_item_mode(x, caps, allow, Some(true), None, None, mode))
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
@@ -1000,7 +1050,7 @@ fn resume_tracks_page(state: &Value, v: &Value, lang: Lang) -> Reply {
     let allow = HostAllowlist::global();
     let page = state["page"].as_u64().unwrap_or(0) as u32;
     let all_liked = state["all_liked"] == true;
-    let sequential = playback_sequential(state);
+    let mode = playback_mode(state);
     let lib = lib_from_state(state);
     let total = resp["count"].as_u64().unwrap_or(0);
     let rows = vk_rows(&resp);
@@ -1008,7 +1058,7 @@ fn resume_tracks_page(state: &Value, v: &Value, lang: Lang) -> Reply {
         .iter()
         .filter_map(|x| {
             let liked = if all_liked { Some(true) } else { membership(x, lib.as_ref()) };
-            track_item_mode(x, caps, allow, liked, None, None, sequential)
+            track_item_mode(x, caps, allow, liked, None, None, mode)
         })
         .collect();
     let more = !rows.is_empty() && u64::from(page.saturating_add(1).saturating_mul(PAGE_SIZE)) < total;
@@ -1069,12 +1119,12 @@ fn resume_recs_page(state: &Value, v: &Value, lang: Lang) -> Reply {
     let caps = Caps::from_params(&state["caps"]);
     let allow = HostAllowlist::global();
     let page = state["page"].as_u64().unwrap_or(0) as u32;
-    let sequential = playback_sequential(state);
+    let mode = playback_mode(state);
     let lib = lib_from_state(state);
     let rows = vk_rows(&resp);
     let items: Vec<Value> = rows
         .iter()
-        .filter_map(|x| track_item_mode(x, caps, allow, membership(x, lib.as_ref()), None, None, sequential))
+        .filter_map(|x| track_item_mode(x, caps, allow, membership(x, lib.as_ref()), None, None, mode))
         .collect();
     let more = rows.len() >= PAGE_SIZE as usize;
     let mut reply = json!({"items": items, "next_cursor": more.then(|| (page + 1).to_string())});
@@ -1088,13 +1138,14 @@ fn resume_recs_page(state: &Value, v: &Value, lang: Lang) -> Reply {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn start_detail(id: &str, uid: i64, page: u32, caps: Caps, sequential: bool, grid: bool, my_lib: Value, cookie_keys: Value) -> Reply {
+fn start_detail(id: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, grid: bool, my_lib: Value, cookie_keys: Value) -> Reply {
+    let sequential = mode.to_state_value();
     if let Some(tab) = id.strip_prefix("tab:") {
-        return start_browse(tab, uid, page, caps, sequential, grid, my_lib, cookie_keys);
+        return start_browse(tab, uid, page, caps, mode, grid, my_lib, cookie_keys);
     }
     if let Some(rest) = id.strip_prefix("find:") {
         let (kind, term) = rest.split_once(':').ok_or("Invalid search link.")?;
-        return start_search_kind(kind, term, uid, page, caps, sequential, grid, my_lib, cookie_keys);
+        return start_search_kind(kind, term, uid, page, caps, mode, grid, my_lib, cookie_keys);
     }
     if let Some(artist_id) = id.strip_prefix("songs:").filter(|s| valid_artist_id(s)) {
         let spec = api_spec(
@@ -1218,7 +1269,7 @@ pub fn format_playlist_reply(state: &Value, tracks_resp: &Value, meta: Option<&V
     let allow = HostAllowlist::global();
     let uid = state["uid"].as_i64().unwrap_or(0);
     let page = state["page"].as_u64().unwrap_or(0) as u32;
-    let sequential = playback_sequential(state);
+    let mode = playback_mode(state);
     let is_album = state["is_album"] == true;
     let pl_id = state["pl_id"].as_str().unwrap_or_default();
     let lib = lib_from_state(state);
@@ -1263,7 +1314,7 @@ pub fn format_playlist_reply(state: &Value, tracks_resp: &Value, meta: Option<&V
                 membership(x, lib.as_ref()),
                 Some(base_idx.saturating_add(i as u16 + 1)),
                 override_info,
-                sequential,
+                mode,
             )
         })
         .collect();
@@ -1333,7 +1384,7 @@ fn resume_artist_top_albums(state: &Value, v: &Value, _lang: Lang) -> Reply {
     let allow = HostAllowlist::global();
     let uid = state["uid"].as_i64().unwrap_or(0);
     let artist_id = state["artist_id"].as_str().unwrap_or_default();
-    let sequential = playback_sequential(state);
+    let mode = playback_mode(state);
     let lib = lib_from_state(state);
     let mut p = Page::default();
     let raw = &state["artist_data"];
@@ -1349,7 +1400,7 @@ fn resume_artist_top_albums(state: &Value, v: &Value, _lang: Lang) -> Reply {
     }
     let tracks: Vec<Value> = vk_rows(&state["tracks_data"])
         .iter()
-        .filter_map(|x| track_item_mode(x, caps, allow, membership(x, lib.as_ref()), None, None, sequential))
+        .filter_map(|x| track_item_mode(x, caps, allow, membership(x, lib.as_ref()), None, None, mode))
         .collect();
     if !tracks.is_empty() {
         let label = caps.lang.text("Популярные треки", "Popular tracks");
@@ -1383,10 +1434,10 @@ fn resume_track_info(state: &Value, v: &Value, lang: Lang) -> Reply {
     };
     let caps = Caps::from_params(&state["caps"]);
     let allow = HostAllowlist::global();
-    let sequential = playback_sequential(state);
+    let mode = playback_mode(state);
     let lib = lib_from_state(state);
     let raw = resp.as_array().and_then(|arr| arr.first()).ok_or_else(|| VkError::NotFound.message(lang))?;
-    let mut item = track_item_mode(raw, caps, allow, membership(raw, lib.as_ref()), None, None, sequential)
+    let mut item = track_item_mode(raw, caps, allow, membership(raw, lib.as_ref()), None, None, mode)
         .ok_or_else(|| VkError::NotFound.message(lang))?;
     item["open"] = json!(false);
     let seed = state["track_seed"].as_str().unwrap_or_default().to_owned();
@@ -1402,7 +1453,7 @@ fn resume_track_info(state: &Value, v: &Value, lang: Lang) -> Reply {
 fn resume_track_similar(state: &Value, v: &Value, _lang: Lang) -> Reply {
     let caps = Caps::from_params(&state["caps"]);
     let allow = HostAllowlist::global();
-    let sequential = playback_sequential(state);
+    let mode = playback_mode(state);
     let lib = lib_from_state(state);
     let item = state["subject_item"].clone();
     let mut p = Page::default();
@@ -1422,7 +1473,7 @@ fn resume_track_similar(state: &Value, v: &Value, _lang: Lang) -> Reply {
     if let Ok(rec) = unwrap_http_reply(v) {
         let rows: Vec<Value> = vk_rows(&rec)
             .iter()
-            .filter_map(|x| track_item_mode(x, caps, allow, membership(x, lib.as_ref()), None, None, sequential))
+            .filter_map(|x| track_item_mode(x, caps, allow, membership(x, lib.as_ref()), None, None, mode))
             .collect();
         if !rows.is_empty() {
             p.section(caps.lang.text("Похожие треки", "Similar tracks"), Layout::Rows, rows);
@@ -1436,7 +1487,8 @@ fn resume_track_similar(state: &Value, v: &Value, _lang: Lang) -> Reply {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn start_search(query: &str, uid: i64, page: u32, caps: Caps, sequential: bool, grid: bool, my_lib: Value, cookie_keys: Value) -> Reply {
+fn start_search(query: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, grid: bool, my_lib: Value, cookie_keys: Value) -> Reply {
+    let sequential = mode.to_state_value();
     if query.is_empty() || query.chars().count() > 512 || query.chars().any(char::is_control) {
         return Ok(json!({"items": [], "next_cursor": null}));
     }
@@ -1463,13 +1515,13 @@ fn start_search(query: &str, uid: i64, page: u32, caps: Caps, sequential: bool, 
             LinkTarget::Artist(a) => format!("artist:{a}"),
             LinkTarget::OwnerLibrary(o) => format!("owner:{o}"),
         };
-        return start_detail(&id, uid, page, caps, sequential, grid, my_lib, cookie_keys);
+        return start_detail(&id, uid, page, caps, mode, grid, my_lib, cookie_keys);
     }
     let prefixes = ["track:", "artist:", "album:", "playlist:", "lyrics:"];
     if let Some((prefix, rest)) = query.split_once(':')
         && prefixes.contains(&format!("{prefix}:").as_str())
     {
-        return start_search_kind(prefix, rest.trim(), uid, page, caps, sequential, grid, my_lib, cookie_keys);
+        return start_search_kind(prefix, rest.trim(), uid, page, caps, mode, grid, my_lib, cookie_keys);
     }
     if caps.links && page == 0 {
         let spec = api_spec(
@@ -1487,7 +1539,7 @@ fn start_search(query: &str, uid: i64, page: u32, caps: Caps, sequential: bool, 
         });
         return call_vk_with_retry(spec, "mixed_tracks", st, caps.lang);
     }
-    start_search_kind("track", query, uid, page, caps, sequential, grid, my_lib, cookie_keys)
+    start_search_kind("track", query, uid, page, caps, mode, grid, my_lib, cookie_keys)
 }
 
 fn resume_coll_playlists(state: &Value, v: &Value, lang: Lang) -> Reply {
@@ -1524,14 +1576,14 @@ fn resume_coll_playlists(state: &Value, v: &Value, lang: Lang) -> Reply {
 fn resume_coll_tracks(state: &Value, v: &Value, _lang: Lang) -> Reply {
     let caps = Caps::from_params(&state["caps"]);
     let allow = HostAllowlist::global();
-    let sequential = playback_sequential(state);
+    let mode = playback_mode(state);
     let mut p = Page::default();
     p.section(caps.lang.text("Альбомы", "Albums"), Layout::Grid, state["albums"].as_array().cloned().unwrap_or_default());
     p.section(caps.lang.text("Плейлисты", "Playlists"), Layout::Grid, state["playlists"].as_array().cloned().unwrap_or_default());
     if let Ok(resp) = unwrap_http_reply(v) {
         let tracks: Vec<Value> = vk_rows(&resp)
             .iter()
-            .filter_map(|x| track_item_mode(x, caps, allow, Some(true), None, None, sequential))
+            .filter_map(|x| track_item_mode(x, caps, allow, Some(true), None, None, mode))
             .collect();
         p.section(caps.lang.text("Мои треки", "My tracks"), Layout::Rows, tracks);
     }
@@ -1546,7 +1598,7 @@ fn resume_mixed_step(state: &Value, v: &Value, lang: Lang, kind: &str) -> Reply 
     let caps = Caps::from_params(&state["caps"]);
     let allow = HostAllowlist::global();
     let uid = state["uid"].as_i64().unwrap_or(0);
-    let sequential = playback_sequential(state);
+    let mode = playback_mode(state);
     let lib = lib_from_state(state);
     let mut groups = state["groups"].clone();
     match unwrap_http_reply(v) {
@@ -1554,7 +1606,7 @@ fn resume_mixed_step(state: &Value, v: &Value, lang: Lang, kind: &str) -> Reply 
             let items: Vec<Value> = vk_rows(&resp)
                 .iter()
                 .filter_map(|x| match kind {
-                    "track" => track_item_mode(x, caps, allow, membership(x, lib.as_ref()), None, None, sequential),
+                    "track" => track_item_mode(x, caps, allow, membership(x, lib.as_ref()), None, None, mode),
                     "album" => playlist_item(x, caps, allow, Some(true), Some(uid)),
                     "artist" => artist_item(x, allow),
                     _ => playlist_item(x, caps, allow, Some(false), Some(uid)),
@@ -1607,7 +1659,8 @@ fn finish_mixed(groups: &Value, query: &str, caps: Caps) -> Value {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn start_search_kind(kind: &str, term: &str, uid: i64, page: u32, caps: Caps, sequential: bool, grid: bool, my_lib: Value, cookie_keys: Value) -> Reply {
+fn start_search_kind(kind: &str, term: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, grid: bool, my_lib: Value, cookie_keys: Value) -> Reply {
+    let sequential = mode.to_state_value();
     if term.is_empty() {
         let mut reply = json!({"items": [], "next_cursor": null});
         if caps.categories {
@@ -1650,7 +1703,7 @@ fn resume_search_kind(state: &Value, v: &Value, lang: Lang) -> Reply {
     let uid = state["uid"].as_i64().unwrap_or(0);
     let kind = state["kind"].as_str().unwrap_or("track");
     let page = state["page"].as_u64().unwrap_or(0) as u32;
-    let sequential = playback_sequential(state);
+    let mode = playback_mode(state);
     let lib = lib_from_state(state);
     let total = resp["count"].as_u64().unwrap_or(0);
     let rows = vk_rows(&resp);
@@ -1660,7 +1713,7 @@ fn resume_search_kind(state: &Value, v: &Value, lang: Lang) -> Reply {
             "album" => playlist_item(x, caps, allow, Some(true), Some(uid)),
             "playlist" => playlist_item(x, caps, allow, Some(false), Some(uid)),
             "artist" => artist_item(x, allow),
-            _ => track_item_mode(x, caps, allow, membership(x, lib.as_ref()), None, None, sequential),
+            _ => track_item_mode(x, caps, allow, membership(x, lib.as_ref()), None, None, mode),
         })
         .collect();
     let more = !rows.is_empty() && u64::from(page.saturating_add(1).saturating_mul(PAGE_SIZE)) < total;
@@ -1678,7 +1731,8 @@ fn resume_search_kind(state: &Value, v: &Value, lang: Lang) -> Reply {
     Ok(reply)
 }
 
-fn start_metadata(params: &Value, sequential: bool, cookie_keys: Value) -> Reply {
+fn start_metadata(params: &Value, mode: PlaybackMode, cookie_keys: Value) -> Reply {
+    let sequential = mode.to_state_value();
     let caps = Caps::from_params(params);
     let ids = params["ids"].as_array().ok_or("Missing track IDs.")?;
     if !(1..=MAX_PLAYLIST_ITEMS as usize).contains(&ids.len()) {
@@ -1700,19 +1754,19 @@ fn resume_metadata(state: &Value, v: &Value, lang: Lang) -> Reply {
     };
     let caps = Caps::from_params(&state["caps"]);
     let allow = HostAllowlist::global();
-    let sequential = playback_sequential(state);
+    let mode = playback_mode(state);
     let rows = resp.as_array().map(Vec::as_slice).unwrap_or_default();
     let liked = caps.known_liked.then_some(true);
     let ids = state["ids"].as_array().map(Vec::as_slice).unwrap_or_default();
     let mut out = Vec::with_capacity(ids.len());
     for id_val in ids {
-        let Some(tid) = id_val.as_str().and_then(VkTrackId::parse_item_id) else {
+        let Some((tid, forced_seq)) = id_val.as_str().and_then(VkTrackId::parse_item_id_with_mode) else {
             out.push(Value::Null);
             continue;
         };
         let found = rows.iter().find(|r| r["owner_id"].as_i64() == Some(tid.owner_id) && r["id"].as_u64() == Some(tid.id));
         if let Some(raw) = found
-            && let Some(meta) = stream_metadata(raw, caps, allow, liked, sequential)
+            && let Some(meta) = stream_metadata(raw, caps, allow, liked, forced_seq.unwrap_or_else(|| mode.is_track_sequential(raw)))
         {
             let mut row = json!({"stream": meta});
             if !caps.stream_details {
@@ -1784,7 +1838,7 @@ fn validate_stream_reply(meta: &Value, url: &str) -> Option<&'static str> {
     None
 }
 
-fn start_resolve(params: &Value, sequential: bool, cookie_keys: Value) -> Reply {
+fn start_resolve(params: &Value, mode: PlaybackMode, cookie_keys: Value) -> Reply {
     let caps = Caps::from_params(params);
     let id_str = params["id"].as_str().ok_or("Missing track ID.")?;
     let (tid, forced_seq) = VkTrackId::parse_item_id_with_mode(id_str).ok_or("Invalid VK track ID.")?;
@@ -1792,13 +1846,13 @@ fn start_resolve(params: &Value, sequential: bool, cookie_keys: Value) -> Reply 
     let spec = api_spec("audio.getById", vec![("audios".into(), tid.to_vk_param())]);
     let st = json!({
         "caps": caps_json(caps),
-        "sequential": sequential,
+        "sequential": mode.to_state_value(),
         "forced_seq": forced_seq,
         "tid_label": tid_label,
         "cookie_keys": cookie_keys
     });
     // Record only non-secret attempt info (no URL, token, cookie, or access_key).
-    let diag = format!("try={tid_label} seq={sequential}");
+    let diag = format!("try={tid_label} seq={forced_seq:?} mode={mode:?}");
     Ok(json!({
         "$call": {
             "method": "storage.set",
@@ -1822,22 +1876,24 @@ fn save_diag_and_unavailable(diag: String) -> Reply {
 
 fn resume_resolve(state: &Value, v: &Value, lang: Lang) -> Reply {
     let tid_label = state["tid_label"].as_str().unwrap_or("?");
-    let sequential = playback_sequential(state);
+    let mode = playback_mode(state);
+    let forced_seq = state["forced_seq"].as_bool();
     let resp = match unwrap_http_reply(v) {
         Ok(r) => r,
         Err(e) => {
             if e == VkError::AuthExpired && state["refreshed"] != true && state["replay"].is_object() {
                 return maybe_refresh(e, state, lang);
             }
-            let diag = format!("err_vk={e:?} track={tid_label} seq={sequential}");
+            let diag = format!("err_vk={e:?} track={tid_label} mode={mode:?}");
             return save_diag_and_err(diag, e.message(lang), lang);
         }
     };
     let caps = Caps::from_params(&state["caps"]);
     let allow = HostAllowlist::global();
     let Some(raw) = vk_rows(&resp).first() else {
-        return save_diag_and_unavailable(format!("unavailable=empty_rows track={tid_label} seq={sequential}"));
+        return save_diag_and_unavailable(format!("unavailable=empty_rows track={tid_label} mode={mode:?}"));
     };
+    let sequential = forced_seq.unwrap_or_else(|| mode.is_track_sequential(raw));
     if let Some(c) = raw["content_restricted"].as_u64().filter(|c| *c > 0) {
         return save_diag_and_unavailable(format!("unavailable=restricted:{c} track={tid_label} seq={sequential}"));
     }
@@ -1928,6 +1984,7 @@ fn resume_resolve_probed(state: &Value, v: &Value, lang: Lang) -> Reply {
     Ok(reply)
 }
 
+#[cfg(test)]
 pub(crate) fn collect_radio_items(
     rows: &[Value],
     caps: Caps,
@@ -1936,11 +1993,24 @@ pub(crate) fn collect_radio_items(
     emit_limit: usize,
     tag_mode: bool,
 ) -> (Vec<Value>, u32) {
+    let mode = if sequential { PlaybackMode::Sequential } else { PlaybackMode::Seekable };
+    collect_radio_items_mode(rows, caps, allow, mode, emit_limit, tag_mode)
+}
+
+pub(crate) fn collect_radio_items_mode(
+    rows: &[Value],
+    caps: Caps,
+    allow: &HostAllowlist,
+    mode: PlaybackMode,
+    emit_limit: usize,
+    tag_mode: bool,
+) -> (Vec<Value>, u32) {
     let mut items = Vec::new();
     let mut consumed = 0u32;
     let mut fallback: Option<(u32, Value)> = None;
     for raw in rows {
         consumed += 1;
+        let sequential = mode.is_track_sequential(raw);
         if let Some(tid) = mapping::track_id_from_value(raw)
             && raw["content_restricted"].as_u64().is_none_or(|c| c == 0)
             && let Some(meta) = stream_metadata(raw, caps, allow, None, sequential)
@@ -2037,7 +2107,8 @@ fn parse_radio_cursor(cursor: &str) -> Result<RadioCursor, String> {
     Err("Invalid radio cursor.".into())
 }
 
-fn start_radio(params: &Value, sequential: bool, cookie_keys: Value) -> Reply {
+fn start_radio(params: &Value, mode: PlaybackMode, cookie_keys: Value) -> Reply {
+    let sequential = mode.to_state_value();
     let caps = Caps::from_params(params);
     let cursor = params["cursor"].as_str().ok_or("Missing radio cursor.")?;
     let RadioCursor { seed, offset, fetch_count, emit_limit, next_base, mode } = parse_radio_cursor(cursor)?;
@@ -2063,7 +2134,7 @@ fn finish_radio_reply(
     _cursor_mode: Option<bool>,
 ) -> Reply {
     let allow = HostAllowlist::global();
-    let sequential = playback_sequential(state);
+    let mode = playback_mode(state);
     let is_start = state["is_start"] == true;
     let emit_limit = state["emit_limit"]
         .as_u64()
@@ -2072,7 +2143,7 @@ fn finish_radio_reply(
     let offset = state["offset"].as_u64().unwrap_or(0) as u32;
     let fetch_count = state["fetch_count"].as_u64().unwrap_or(RADIO_FETCH_COUNT as u64) as u32;
 
-    let (items, consumed) = collect_radio_items(rows, caps, allow, sequential, emit_limit, false);
+    let (items, consumed) = collect_radio_items_mode(rows, caps, allow, mode, emit_limit, mode == PlaybackMode::Auto);
     if is_start && items.is_empty() {
         return Err(lang
             .text(

@@ -435,6 +435,23 @@ pub fn extract_artwork(v: &Value, allow: &HostAllowlist) -> Option<String> {
     None
 }
 
+pub fn is_likely_seekable_track(raw: &Value) -> bool {
+    // Classic `cs1-*`/`cs9-*` nodes without `audio_streams` pass honeyamp's Range/ETag probe,
+    // whereas `psv4` (`/s/v1/amp2/` + `audio_streams`) fails `http.probe_audio`.
+    if raw["audio_streams"].as_array().is_some_and(|a| !a.is_empty()) {
+        return false;
+    }
+    let Some((url, _)) = resolve_audio_url(raw) else {
+        return false;
+    };
+    let Some(host) = url_host(&url) else {
+        return false;
+    };
+    let host_lc = host.to_ascii_lowercase();
+    (host_lc.starts_with("cs1-") || host_lc.starts_with("cs9-"))
+        && (host_lc.ends_with(".vkuseraudio.ru") || host_lc.ends_with(".vkuseraudio.net"))
+}
+
 /// Resolve a direct playable MP3 HTTPS URL from a VK track object.
 /// Always stays deterministic on `"mp3"` so `metadata` and `resolve` never trigger
 /// honeyamp's `"stream format changed"` check.

@@ -11,7 +11,7 @@ fn manifest_validates_against_honeyamp_050() {
     let raw = include_bytes!("../plugin.json");
     let manifest = Manifest::parse(raw).expect("plugin.json must validate against honeyamp f6568ee");
     assert_eq!(manifest.id, "dejid9.vk-music");
-    assert_eq!(manifest.version.to_string(), "0.3.7");
+    assert_eq!(manifest.version.to_string(), "0.3.8");
     assert_eq!(manifest.runtime, honeyamp_plugins::manifest::Runtime::Wasm);
     assert!(manifest.account.is_none());
     assert_eq!(manifest.provides["honeyamp.playback"].to_string(), "1.2.0");
@@ -280,4 +280,63 @@ fn radio_skips_restricted_prefers_playable_and_tags_mode() {
     );
     assert_eq!(resolve_audio_url(&json!({"url": "", "audio_streams": [{"type": "aac", "url": "https://vd1.okcdn.ru/x.m4a"}]})), None);
     assert_eq!(artist_names(&json!({"main_artists": [{"name": "Porter Robinson"}], "featured_artists": [{"name": "Amy Millan"}]})), "Porter Robinson, Amy Millan");
+}
+
+#[test]
+fn auto_mode_uses_range_for_cs_nodes_and_sequential_for_psv4() {
+    let allow = HostAllowlist::global();
+    let caps = Caps::from_params(&json!({"locale": "ru", "queue_metadata": true, "stream_details": true}));
+    let cs_track = json!({
+        "owner_id": -173135991, "id": 456240538, "title": "BONNIE", "artist": "Vylet", "duration": 262,
+        "url": "https://cs9-4v4.vkuseraudio.ru/s/v1/acmp/sample.mp3"
+    });
+    let psv4_track = json!({
+        "owner_id": -173135991, "id": 456240540, "title": "BIND", "artist": "Vylet", "duration": 185,
+        "url": "https://psv4.vkuseraudio.ru/s/v1/amp2/sample.mp3",
+        "audio_streams": [{"type": "aac", "url": "https://vd479.okcdn.ru/x.m4a"}]
+    });
+    assert!(mapping::is_likely_seekable_track(&cs_track));
+    assert!(!mapping::is_likely_seekable_track(&psv4_track));
+
+    let cs_item = track_item_mode(&cs_track, caps, allow, None, None, None, PlaybackMode::Auto).unwrap();
+    assert_eq!(cs_item["id"], "track:-173135991:456240538.r");
+    assert!(cs_item["queue_metadata"].get("sequential").is_none());
+
+    let psv4_item = track_item_mode(&psv4_track, caps, allow, None, None, None, PlaybackMode::Auto).unwrap();
+    assert_eq!(psv4_item["id"], "track:-173135991:456240540.s");
+    assert_eq!(psv4_item["queue_metadata"]["sequential"], true);
+
+    // `resume_resolve` honors `.s` / `.r` suffix from Auto mode.
+    let resolve_s = handle(Request {
+        method: "resume".into(),
+        params: json!({
+            "state": {
+                "op": "resolve_done", "caps": {"locale": "ru"}, "sequential": "auto",
+                "forced_seq": true, "tid_label": "-173135991:456240540", "cookie_keys": ["remixsid"]
+            },
+            "result": {"status": 200, "text": json!({"response": [cs_track]}).to_string()}
+        }),
+    })
+    .unwrap();
+    assert_eq!(resolve_s["stream"]["sequential"], true);
+
+    let resolve_r = handle(Request {
+        method: "resume".into(),
+        params: json!({
+            "state": {
+                "op": "resolve_done", "caps": {"locale": "ru"}, "sequential": "auto",
+                "forced_seq": false, "tid_label": "-173135991:456240538", "cookie_keys": ["remixsid"]
+            },
+            "result": {"status": 200, "text": json!({"response": [cs_track]}).to_string()}
+        }),
+    })
+    .unwrap();
+    assert_eq!(resolve_r["$call"]["method"], "http.probe_audio");
+
+    // Radio in Auto mode tags each track individually.
+    let (radio_items, _) = collect_radio_items_mode(&[cs_track, psv4_track], caps, allow, PlaybackMode::Auto, 20, true);
+    assert_eq!(radio_items[0]["id"], "track:-173135991:456240538.r");
+    assert!(radio_items[0]["stream"].get("sequential").is_none());
+    assert_eq!(radio_items[1]["id"], "track:-173135991:456240540.s");
+    assert_eq!(radio_items[1]["stream"]["sequential"], true);
 }
