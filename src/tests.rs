@@ -9,9 +9,9 @@ use honeyamp_plugins::Manifest;
 #[test]
 fn manifest_validates_against_honeyamp_050() {
     let raw = include_bytes!("../plugin.json");
-    let manifest = Manifest::parse(raw).expect("plugin.json must validate against honeyamp 4159465");
+    let manifest = Manifest::parse(raw).expect("plugin.json must validate against honeyamp 5b058b84");
     assert_eq!(manifest.id, "dejid9.vk-music");
-    assert_eq!(manifest.version.to_string(), "0.4.6");
+    assert_eq!(manifest.version.to_string(), "0.4.7");
     assert_eq!(manifest.runtime, honeyamp_plugins::manifest::Runtime::Wasm);
     assert!(manifest.account.is_none());
     assert_eq!(manifest.provides["honeyamp.playback"].to_string(), "1.2.0");
@@ -970,15 +970,73 @@ fn check_probe_uses_execute_and_handles_both_ok_and_error() {
         params: json!({"state": exec_call["$call"]["state"], "result": {"status": 200, "text": json!({"response": ok_resp}).to_string()}}),
     })
     .unwrap();
-    let msg_ok = ok_next["$call"]["state"]["message"].as_str().unwrap();
-    assert!(msg_ok.contains("[exec: ok:p=7]"), "unexpected msg: {msg_ok}");
-    assert!(msg_ok.contains("[probe: probe=ok:"), "unexpected msg: {msg_ok}");
+    let msg_ok = ok_next["$call"]["state"]["extra"].as_str().unwrap();
+    assert!(msg_ok.contains("[exec: ok:p=7]"), "unexpected extra: {msg_ok}");
+    assert!(msg_ok.contains("[probe: probe=ok:"), "unexpected extra: {msg_ok}");
 
     let err_next = handle(Request {
         method: "resume".into(),
         params: json!({"state": exec_call["$call"]["state"], "result": {"status": 200, "text": json!({"error": {"error_code": 15}}).to_string()}}),
     })
     .unwrap();
-    let msg_err = err_next["$call"]["state"]["message"].as_str().unwrap();
-    assert!(msg_err.contains("[exec: err:denied]"), "unexpected msg: {msg_err}");
+    let msg_err = err_next["$call"]["state"]["extra"].as_str().unwrap();
+    assert!(msg_err.contains("[exec: err:denied]"), "unexpected extra: {msg_err}");
+
+    // Detailed probe codes from honeyamp 5b058b84 must pass through verbatim and lead check's toast.
+    assert_eq!(
+        VkError::from_host_error(&json!({"code": "audio_range_invalid", "message": "Could not check audio seeking."})),
+        VkError::NetworkCode("audio_range_invalid".into())
+    );
+    assert_eq!(
+        VkError::from_host_error(&json!({"code": "audio_http_403", "message": "Could not check audio seeking."})),
+        VkError::NetworkCode("audio_http_403".into())
+    );
+    let diag_next = handle(Request {
+        method: "resume".into(),
+        params: json!({
+            "state": {
+                "op": "check_diag",
+                "message": "ВК: Денис Вафин (334765553), без подп.",
+                "extra": "[exec: ok:p=8] [probe: probe=ok:s=5]",
+                "lang": "ru"
+            },
+            "result": {"value": "err_probe_call=NetworkCode(\"audio_range_invalid\") track=-173135991:456240537 host=psv4.vkuseraudio.ru"}
+        }),
+    })
+    .unwrap();
+    let cat_done = handle(Request {
+        method: "resume".into(),
+        params: json!({"state": diag_next["$call"]["state"], "result": {"value": "explore=ok"}}),
+    })
+    .unwrap();
+    let final_msg = cat_done["message"].as_str().unwrap();
+    let shown: String = final_msg.chars().filter(|c| !c.is_control()).take(180).collect();
+    assert!(
+        shown.contains("err_probe_call=NetworkCode(\"audio_range_invalid\") track=-173135991:456240537 host=psv4.vkuseraudio.ru"),
+        "full probe diag must fit inside 180-char toast: {shown}"
+    );
+}
+
+#[test]
+fn probe_not_seekable_records_reason_from_honeyamp_5b058b84() {
+    let st = json!({
+        "op": "resolve_probed",
+        "tid_label": "-1:2",
+        "host": "psv4.vkuseraudio.ru",
+        "meta": {"extension": "mp3"},
+        "stream_details": true,
+        "lang": "ru"
+    });
+    let res = handle(Request {
+        method: "resume".into(),
+        params: json!({"state": st, "result": {"url": "https://psv4.vkuseraudio.ru/a.mp3", "seekable": false, "reason": "no_strong_etag"}}),
+    })
+    .unwrap();
+    assert_eq!(res["$call"]["method"], "storage.set");
+    assert_eq!(res["$call"]["params"]["key"], RESOLVE_DIAG_KEY);
+    assert!(
+        res["$call"]["params"]["value"].as_str().unwrap().contains("reason=no_strong_etag"),
+        "expected reason in diag: {}",
+        res["$call"]["params"]["value"]
+    );
 }

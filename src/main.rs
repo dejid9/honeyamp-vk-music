@@ -338,10 +338,15 @@ fn resume(v: &Value) -> Reply {
         }
         "check_diag" => {
             let base = state["message"].as_str().unwrap_or_default();
+            let extra = state["extra"].as_str().unwrap_or_default();
             let diag = if v["error"].is_null() { v["result"]["value"].as_str() } else { None };
+            // Put [diag: ...] right after the short account header so it never gets
+            // clipped by honeyamp's 180-character action toast limit.
             let msg = match diag.filter(|s| !s.is_empty()) {
-                Some(d) => format!("{base}\n[diag: {d}]"),
-                None => base.to_owned(),
+                Some(d) if extra.is_empty() => format!("{base} [diag: {d}]"),
+                Some(d) => format!("{base} [diag: {d}] {extra}"),
+                None if extra.is_empty() => base.to_owned(),
+                None => format!("{base} {extra}"),
             };
             Ok(json!({
                 "$call": {
@@ -470,17 +475,14 @@ fn resume(v: &Value) -> Reply {
                     .or_else(|| r["status"].as_str().map(|s| s == "active" || s == "trial"))
             });
             let sub_text = match sub {
-                Some(true) => lang.text("подписка активна", "subscription active"),
-                Some(false) => lang.text(
-                    "без подписки (доступность треков зависит от ВК)",
-                    "no active subscription (track availability depends on VK)",
-                ),
-                None => lang.text("статус подписки неизвестен", "subscription status unknown"),
+                Some(true) => lang.text("подписка", "sub ok"),
+                Some(false) => lang.text("без подп.", "no sub"),
+                None => lang.text("подп. ?", "sub ?"),
             };
             let msg = if lang.is_ru() {
-                format!("Аккаунт ВК распознан: {name} (ID {uid}), {sub_text}.")
+                format!("ВК: {name} ({uid}), {sub_text}.")
             } else {
-                format!("VK account recognized: {name} (ID {uid}), {sub_text}.")
+                format!("VK: {name} ({uid}), {sub_text}.")
             };
             Ok(json!({
                 "$call": {
@@ -501,11 +503,11 @@ fn resume(v: &Value) -> Reply {
             let uid = state["uid"].as_i64().unwrap_or(0);
             let spec = if uid > 0 {
                 let code = format!(
-                    "return {{\"c\":API.catalog.getAudio({{\"owner_id\":{uid},\"need_blocks\":1,\"extended\":1}}),\"p\":API.audio.getPlaylists({{\"count\":1}}).count}};"
+                    "return {{\"c\":API.catalog.getAudio({{\"owner_id\":{uid},\"need_blocks\":1,\"extended\":1}}),\"p\":API.audio.getPlaylists({{\"owner_id\":{uid},\"count\":1}}).count}};"
                 );
                 api_spec("execute", vec![("code".into(), code)])
             } else {
-                api_spec("execute", vec![("code".into(), "return {\"p\":API.audio.getPlaylists({\"count\":1}).count};".into())])
+                api_spec("execute", vec![("code".into(), "return {\"p\":0};".into())])
             };
             let next = json!({
                 "message": state["message"],
@@ -541,13 +543,13 @@ fn resume(v: &Value) -> Reply {
                 Err(e) => (format!("err:{}", diag_err_code(&e)), "probe=skip".to_owned()),
             };
             let base = state["message"].as_str().unwrap_or_default();
-            let msg = format!("{base}\n[exec: {exec_tag}] [probe: {probe}]");
+            let extra = format!("[exec: {exec_tag}] [probe: {probe}]");
             Ok(json!({
                 "$call": {
                     "method": "storage.get",
                     "on_error": true,
                     "params": {"area": "cache", "key": RESOLVE_DIAG_KEY},
-                    "state": {"op": "check_diag", "message": msg, "lang": lang_code(lang)}
+                    "state": {"op": "check_diag", "message": base, "extra": extra, "lang": lang_code(lang)}
                 }
             }))
         }
@@ -2912,7 +2914,8 @@ fn resume_resolve_probed(state: &Value, v: &Value, lang: Lang) -> Reply {
     let url = result["url"].as_str().ok_or_else(|| VkError::InvalidResponse.message(lang))?;
     let seekable = result["seekable"].as_bool().unwrap_or(false);
     if !seekable {
-        let diag = format!("err_probe_not_seekable track={tid_label} host={host}");
+        let reason = result["reason"].as_str().unwrap_or("unknown");
+        let diag = format!("err_probe_not_seekable reason={reason} track={tid_label} host={host}");
         let msg = lang
             .text(
                 "Узел CDN ВК не поддерживает перемотку Range/ETag. Переключите «Режим перемотки» на «Последовательный».",
