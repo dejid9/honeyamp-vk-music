@@ -228,14 +228,20 @@ fn artwork_prefers_real_track_cover_in_playlist_and_rejects_placeholders() {
     let item = track_item(&track, caps, allow, None, None, Some(pl_ov), true).unwrap();
     assert_eq!(item["artwork"], "https://sun1-88.vkuserphoto.ru/track.jpg");
 
-    // Page > 0 of a playlist must still fetch playlist metadata so rows 41+ inherit the cover.
+    // Page > 0 checks pl_meta_cache first and falls back to playlist metadata fetch on a miss so rows 41+ inherit the cover.
     let p2_state = json!({
         "op": "pl_tracks", "page": 1, "owner_id": -173135991, "playlist_id": 66, "access_key": "key",
         "pl_id": "playlist:-173135991:66:key", "is_album": false, "caps": {"locale": "ru"}, "cookie_keys": ["remixsid"]
     });
-    let p2_reply = handle(Request {
+    let p2_cache = handle(Request {
         method: "resume".into(),
         params: json!({"state": p2_state, "result": {"status": 200, "text": json!({"response": {"count": 50, "items": [note_track]}}).to_string()}}),
+    })
+    .unwrap();
+    assert_eq!(p2_cache["$call"]["state"]["op"], "pl_meta_cache_read");
+    let p2_reply = handle(Request {
+        method: "resume".into(),
+        params: json!({"state": p2_cache["$call"]["state"], "result": {"value": null}}),
     })
     .unwrap();
     assert_eq!(p2_reply["$call"]["state"]["op"], "pl_meta");
