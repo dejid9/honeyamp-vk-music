@@ -104,18 +104,6 @@ pub fn tab_title(id: &str, lang: Lang) -> &'static str {
     }
 }
 
-pub fn back_home(lang: Lang) -> &'static str {
-    lang.text("← Главная", "← Home")
-}
-
-pub fn back_explore(lang: Lang) -> &'static str {
-    lang.text("← Обзор", "← Explore")
-}
-
-pub fn back_artist(lang: Lang) -> &'static str {
-    lang.text("← К исполнителю", "← Artist")
-}
-
 pub fn search_category_label(kind: &str, lang: Lang) -> &'static str {
     match kind {
         "track" => lang.text("Треки", "Tracks"),

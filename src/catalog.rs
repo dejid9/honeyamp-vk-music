@@ -9,6 +9,7 @@ use crate::mapping::{
 };
 use crate::{MyLibrary, PlaybackMode, membership, track_item_mode};
 use honeyamp_plugin_sdk::source::{Layout, Page};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
@@ -16,10 +17,10 @@ pub const MAX_PAGE_SECTIONS: usize = 10;
 pub const MAX_PAGE_ITEMS: usize = 95;
 pub const MAX_PAGE_LINKS: usize = 8;
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ParsedSection {
     pub title: String,
-    pub layout: Layout,
+    pub layout: String,
     pub items: Vec<Value>,
     pub link: Option<String>,
 }
@@ -353,7 +354,7 @@ fn parse_friend_block(
     my_lib: Option<&MyLibrary>,
     mode: PlaybackMode,
     limit: usize,
-) -> (Layout, Vec<Value>) {
+) -> (String, Vec<Value>) {
     let cards = block["recommended_playlists"]
         .as_array()
         .map(Vec::as_slice)
@@ -418,9 +419,9 @@ fn parse_friend_block(
         }
     }
     if !playlist_items.is_empty() {
-        (Layout::Grid, playlist_items)
+        ("grid".to_owned(), playlist_items)
     } else {
-        (Layout::Rows, track_items)
+        ("rows".to_owned(), track_items)
     }
 }
 
@@ -572,22 +573,22 @@ pub fn parse_catalog_sections(
         let title_lc = title.to_lowercase();
         let (layout, items) = match dt {
             "music_audios" | "audios" => (
-                Layout::Rows,
+                "rows".to_owned(),
                 parse_audio_block(block, &entities, caps, allow, my_lib, mode, default_limit),
             ),
             "music_playlists" | "playlists" => (
-                Layout::Grid,
+                "grid".to_owned(),
                 parse_playlist_block(block, &entities, caps, allow, uid, default_limit),
             ),
             "music_recommended_playlists" | "recommended_playlists" => {
                 parse_friend_block(block, &entities, caps, allow, uid, my_lib, mode, 6)
             }
             "audio_stream_mixes" | "music_stream_mixes" | "mixes" | "music_mixes" | "stream_mixes" => (
-                Layout::Grid,
+                "grid".to_owned(),
                 parse_mix_block(block, &entities, allow, 8),
             ),
             "artist" | "music_artists" => (
-                Layout::Grid,
+                "grid".to_owned(),
                 parse_artist_block(block, &entities, allow, 6),
             ),
             _ => continue,
@@ -612,7 +613,6 @@ pub fn parse_block_items_page(
     uid: i64,
     my_lib: Option<&MyLibrary>,
     mode: PlaybackMode,
-    back_link: (&str, &str),
 ) -> (Value, bool) {
     let entities = Entities::from_response(resp);
     let block = if resp["block"].is_object() { &resp["block"] } else { resp };
@@ -655,7 +655,6 @@ pub fn parse_block_items_page(
     }
     if caps.links {
         reply["heading"] = json!({"title": title});
-        reply["links"] = json!([{"id": back_link.0, "title": clamp_title(back_link.1)}]);
     }
     if caps.action_labels {
         reply["action_labels"] = action_labels(caps.lang);
@@ -727,26 +726,14 @@ pub fn assemble_page(
     caps: Caps,
     max_sections: usize,
     max_items: usize,
-    back_link: Option<(&str, &str)>,
 ) -> Value {
     let mut p = Page::default();
     let max_sec = max_sections.min(MAX_PAGE_SECTIONS);
     let max_it = max_items.min(MAX_PAGE_ITEMS);
-    let link_budget = if back_link.is_some() { MAX_PAGE_LINKS - 1 } else { MAX_PAGE_LINKS };
     let mut used_items = 0usize;
     let mut used_sections = 0usize;
     let mut used_links = 0usize;
     let mut seen_link_ids = HashSet::new();
-
-    if let Some((back_id, back_title)) = back_link
-        && caps.links
-    {
-        let clamped = clamp_title(back_title);
-        if !clamped.is_empty() {
-            seen_link_ids.insert(back_id.to_owned());
-            p.link(back_id, &clamped);
-        }
-    }
 
     for sec in sections {
         if used_sections >= max_sec || used_items >= max_it || sec.items.is_empty() {
@@ -762,7 +749,7 @@ pub fn assemble_page(
             continue;
         }
         if caps.links
-            && used_links < link_budget
+            && used_links < MAX_PAGE_LINKS
             && let Some(link_id) = sec.link
             && seen_link_ids.insert(link_id.clone())
         {
@@ -771,7 +758,8 @@ pub fn assemble_page(
         }
         used_items += slice.len();
         used_sections += 1;
-        p.section(&title, sec.layout, slice);
+        let lay = if sec.layout == "grid" { Layout::Grid } else { Layout::Rows };
+        p.section(&title, lay, slice);
     }
 
     let mut reply = p.finish(None);
@@ -792,30 +780,30 @@ pub fn build_explore_fallback(caps: Caps, recs: Vec<Value>) -> Value {
     if !top_picks.is_empty() {
         sections.push(ParsedSection {
             title: caps.lang.text("Сегодня в плеере", "Recommended today").to_owned(),
-            layout: Layout::Rows,
+            layout: "rows".to_owned(),
             items: top_picks,
             link: (!has_rest).then(|| "recs:all".to_owned()),
         });
     }
     sections.push(ParsedSection {
         title: caps.lang.text("Жанры", "Genres").to_owned(),
-        layout: Layout::Rows,
+        layout: "rows".to_owned(),
         items: build_genre_tiles(caps, 6),
         link: Some("list:genres".to_owned()),
     });
     sections.push(ParsedSection {
         title: caps.lang.text("Настроения и занятия", "Moods & activities").to_owned(),
-        layout: Layout::Rows,
+        layout: "rows".to_owned(),
         items: build_mood_tiles(caps, 5, false),
         link: Some("list:moods".to_owned()),
     });
     if has_rest {
         sections.push(ParsedSection {
             title: caps.lang.text("Рекомендуемые треки", "More recommendations").to_owned(),
-            layout: Layout::Rows,
+            layout: "rows".to_owned(),
             items: rest.into_iter().take(12).collect(),
             link: Some("recs:all".to_owned()),
         });
     }
-    assemble_page(sections, caps, MAX_PAGE_SECTIONS, MAX_PAGE_ITEMS, None)
+    assemble_page(sections, caps, MAX_PAGE_SECTIONS, MAX_PAGE_ITEMS)
 }

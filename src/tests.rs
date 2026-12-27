@@ -560,7 +560,7 @@ fn algorithmic_playlists_accept_negative_ids_and_block_manual_delete() {
     });
     let reply = format_playlist_reply(&pl_state, &json!({"count": 0, "items": []}), None);
     assert_eq!(reply["heading"]["title"], "Плейлист");
-    assert_eq!(reply["links"][0]["id"], "tab:home");
+    assert!(reply.get("links").is_none());
     honeyamp_plugins::source::Request::Detail { id: "playlist:334765553:-21:abc".into(), cursor: None }
         .reply(reply)
         .expect("fallback playlist page must pass honeyamp schema validation");
@@ -615,7 +615,7 @@ fn catalog_parser_handles_headers_friends_mixes_and_schema_limits() {
     assert_eq!(sections[3].items[0]["kind"], "station");
     assert_eq!(sections[3].items[0]["radio_cursor"], "start:mix:mix_rock");
 
-    let page = assemble_page(sections, caps, MAX_PAGE_SECTIONS, MAX_PAGE_ITEMS, None);
+    let page = assemble_page(sections, caps, MAX_PAGE_SECTIONS, MAX_PAGE_ITEMS);
     honeyamp_plugins::source::Request::Browse { tab: "home".into(), cursor: None }
         .reply(page)
         .expect("catalog home page must pass honeyamp schema validation");
@@ -664,7 +664,7 @@ fn explore_and_home_fallbacks_are_grouped_and_schema_valid() {
     let genres = start_detail("list:genres", 334765553, 0, caps, PlaybackMode::Sequential, TrackLayout::Rows, Value::Null, json!([])).unwrap();
     assert_eq!(genres["heading"]["title"], "Жанры");
     assert_eq!(genres["layout"], "rows");
-    assert_eq!(genres["links"][0]["id"], "tab:explore");
+    assert!(genres.get("links").is_none());
     honeyamp_plugins::source::Request::Detail { id: "list:genres".into(), cursor: None }
         .reply(genres)
         .expect("genres detail page must pass schema validation");
@@ -678,7 +678,7 @@ fn explore_and_home_fallbacks_are_grouped_and_schema_valid() {
     assert_eq!(moods["heading"]["title"], "Настроения и занятия");
     assert_eq!(moods["layout"], "rows");
     assert_eq!(moods["items"][0]["kind"], "station");
-    assert_eq!(moods["links"][0]["id"], "tab:home");
+    assert!(moods.get("links").is_none());
     honeyamp_plugins::source::Request::Detail { id: "list:moods".into(), cursor: None }
         .reply(moods)
         .expect("moods detail page must pass schema validation");
@@ -761,4 +761,53 @@ fn catalog_home_response_too_large_triggers_fallback_and_saves_diag() {
     })
     .unwrap();
     assert!(fb["$call"]["params"]["path"].as_str().unwrap().contains("audio.getPlaylists"));
+}
+
+#[test]
+fn catalog_home_fetches_my_playlists_when_absent_and_places_them_first() {
+    let caps = Caps::from_params(&json!({"locale": "ru", "links": true}));
+    let call = start_browse("home", 334765553, 0, caps, PlaybackMode::Sequential, TrackLayout::Rows, Value::Null, json!(["remixsid"])).unwrap();
+    let cat_resp = json!({
+        "catalog": {
+            "default_section": "general",
+            "sections": [{
+                "id": "general",
+                "blocks": [
+                    {"id": "h0", "data_type": "none", "layout": {"name": "header", "title": "Собрано алгоритмами"}},
+                    {"id": "b0", "data_type": "music_playlists", "playlists_ids": ["334765553_-21"]},
+                    {"id": "h1", "data_type": "none", "layout": {"name": "header", "title": "Собрано редакцией"}},
+                    {"id": "b1", "data_type": "music_playlists", "playlists_ids": ["-1_5"]}
+                ]
+            }]
+        },
+        "playlists": [
+            {"owner_id": 334765553, "id": -21, "access_key": "k1", "type": "generated", "title": "Для вас", "count": 100},
+            {"owner_id": -1, "id": 5, "title": "Хиты", "count": 30}
+        ]
+    });
+    let fetch_pl = resume_home_catalog(
+        &call["$call"]["state"],
+        &json!({"result": {"status": 200, "text": json!({"response": cat_resp}).to_string()}}),
+        Lang::Ru,
+    )
+    .unwrap();
+    assert!(fetch_pl["$call"]["params"]["path"].as_str().unwrap().contains("audio.getPlaylists"));
+
+    let save_diag = resume_home_catalog_playlists(
+        &fetch_pl["$call"]["state"],
+        &json!({"result": {"status": 200, "text": json!({"response": {"count": 1, "items": [{"owner_id": 334765553, "id": 99, "title": "Мой лист", "count": 12}]}}).to_string()}}),
+        Lang::Ru,
+    )
+    .unwrap();
+    let page = handle(Request {
+        method: "resume".into(),
+        params: json!({"state": save_diag["$call"]["state"], "result": null}),
+    })
+    .unwrap();
+    assert_eq!(page["sections"][0]["title"], "VK Микс");
+    assert_eq!(page["sections"][1]["title"], "Мои плейлисты");
+    assert_eq!(page["sections"][2]["title"], "Собрано алгоритмами");
+    honeyamp_plugins::source::Request::Browse { tab: "home".into(), cursor: None }
+        .reply(page)
+        .expect("home catalog page with injected My playlists must pass schema validation");
 }

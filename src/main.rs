@@ -566,6 +566,7 @@ fn resume(v: &Value) -> Reply {
             Ok(reply)
         }
         "home_catalog" => resume_home_catalog(state, v, lang),
+        "home_catalog_playlists" => resume_home_catalog_playlists(state, v, lang),
         "home_playlists" => resume_home_playlists(state, v, lang),
         "home_albums" => resume_home_albums(state, v, lang),
         "home_tracks" => resume_home_tracks(state, v, lang),
@@ -954,14 +955,14 @@ pub fn build_home_fallback_page(
 ) -> Value {
     let mut sections = vec![ParsedSection {
         title: caps.lang.text("VK Микс", "VK Mix").to_owned(),
-        layout: Layout::Rows,
+        layout: "rows".to_owned(),
         items: vec![vk_mix_hero(caps)],
         link: None,
     }];
     if !playlists.is_empty() {
         sections.push(ParsedSection {
             title: caps.lang.text("Мои плейлисты", "My playlists").to_owned(),
-            layout: Layout::Grid,
+            layout: "grid".to_owned(),
             items: playlists,
             link: Some("tab:library-playlists".to_owned()),
         });
@@ -969,27 +970,27 @@ pub fn build_home_fallback_page(
     if !similar_tracks.is_empty() {
         sections.push(ParsedSection {
             title: similar_title.unwrap_or_else(|| caps.lang.text("Похожие треки", "Similar tracks").to_owned()),
-            layout: Layout::Rows,
+            layout: "rows".to_owned(),
             items: similar_tracks,
             link: similar_link,
         });
     }
     sections.push(ParsedSection {
         title: caps.lang.text("Жанры", "Genres").to_owned(),
-        layout: Layout::Rows,
+        layout: "rows".to_owned(),
         items: build_genre_tiles(caps, 6),
         link: Some("list:genres".to_owned()),
     });
     sections.push(ParsedSection {
         title: caps.lang.text("Настроения и занятия", "Moods & activities").to_owned(),
-        layout: Layout::Rows,
+        layout: "rows".to_owned(),
         items: build_mood_tiles(caps, 5, false),
         link: Some("list:moods".to_owned()),
     });
     if !albums.is_empty() {
         sections.push(ParsedSection {
             title: caps.lang.text("Сохранённые альбомы", "Saved albums").to_owned(),
-            layout: Layout::Grid,
+            layout: "grid".to_owned(),
             items: albums,
             link: Some("tab:library-albums".to_owned()),
         });
@@ -997,12 +998,12 @@ pub fn build_home_fallback_page(
     if !recent_tracks.is_empty() {
         sections.push(ParsedSection {
             title: caps.lang.text("Недавно добавленные треки", "Recently added tracks").to_owned(),
-            layout: Layout::Rows,
+            layout: "rows".to_owned(),
             items: recent_tracks,
             link: Some("tab:library-tracks".to_owned()),
         });
     }
-    assemble_page(sections, caps, MAX_PAGE_SECTIONS, MAX_PAGE_ITEMS, None)
+    assemble_page(sections, caps, MAX_PAGE_SECTIONS, MAX_PAGE_ITEMS)
 }
 
 fn save_cat_diag_then(diag: String, next_op: &str, mut state: Value, lang: Lang) -> Reply {
@@ -1043,11 +1044,6 @@ fn apply_detail_chrome(reply: &mut Value, state: &Value, caps: Caps, page: u32) 
             h["subtitle"] = json!(sub);
         }
         reply["heading"] = h;
-    }
-    if let Some(id) = state["back_id"].as_str().filter(|s| !s.is_empty())
-        && let Some(title) = state["back_title"].as_str().filter(|s| !s.is_empty())
-    {
-        reply["links"] = json!([{"id": id, "title": title}]);
     }
 }
 
@@ -1161,33 +1157,81 @@ fn resume_home_catalog(state: &Value, v: &Value, lang: Lang) -> Reply {
     }
     let mut sections = vec![ParsedSection {
         title: caps.lang.text("VK Микс", "VK Mix").to_owned(),
-        layout: Layout::Rows,
+        layout: "rows".to_owned(),
         items: vec![vk_mix_hero(caps)],
         link: None,
     }];
+    let reserved = usize::from(!summary.has_my_playlists);
+    let max_cat = MAX_PAGE_SECTIONS.saturating_sub(reserved);
     for sec in parsed {
-        if sections.len() >= MAX_PAGE_SECTIONS {
+        if sections.len() >= max_cat {
             break;
         }
         sections.push(sec);
     }
-    if !summary.has_genres && sections.len() < MAX_PAGE_SECTIONS {
+    if !summary.has_genres && sections.len() < max_cat {
         sections.push(ParsedSection {
             title: caps.lang.text("Жанры", "Genres").to_owned(),
-            layout: Layout::Rows,
+            layout: "rows".to_owned(),
             items: build_genre_tiles(caps, 6),
             link: Some("list:genres".to_owned()),
         });
     }
-    if !summary.has_moods && sections.len() < MAX_PAGE_SECTIONS {
+    if !summary.has_moods && sections.len() < max_cat {
         sections.push(ParsedSection {
             title: caps.lang.text("Настроения и занятия", "Moods & activities").to_owned(),
-            layout: Layout::Rows,
+            layout: "rows".to_owned(),
             items: build_mood_tiles(caps, 5, false),
             link: Some("list:moods".to_owned()),
         });
     }
-    let reply = assemble_page(sections, caps, MAX_PAGE_SECTIONS, MAX_PAGE_ITEMS, None);
+    if !summary.has_my_playlists {
+        let spec = api_spec(
+            "audio.getPlaylists",
+            vec![
+                ("owner_id".into(), uid.to_string()),
+                ("filters".into(), "owned,followed".into()),
+                ("count".into(), "8".into()),
+                ("offset".into(), "0".into()),
+            ],
+        );
+        let next = json!({
+            "uid": uid, "caps": state["caps"], "cookie_keys": state["cookie_keys"],
+            "sections": sections, "diag": diag
+        });
+        return call_vk_with_retry(spec, "home_catalog_playlists", next, lang);
+    }
+    let reply = assemble_page(sections, caps, MAX_PAGE_SECTIONS, MAX_PAGE_ITEMS);
+    save_cat_diag_then(diag, "after_cat_diag_reply", json!({"reply": reply}), lang)
+}
+
+fn resume_home_catalog_playlists(state: &Value, v: &Value, lang: Lang) -> Reply {
+    let caps = Caps::from_params(&state["caps"]);
+    let allow = HostAllowlist::global();
+    let uid = state["uid"].as_i64().unwrap_or(0);
+    let diag = state["diag"].as_str().unwrap_or("home=ok").to_owned();
+    let mut sections: Vec<ParsedSection> =
+        serde_json::from_value(state["sections"].clone()).unwrap_or_default();
+    let playlists: Vec<Value> = unwrap_http_reply(v)
+        .ok()
+        .map(|resp| {
+            vk_rows(&resp)
+                .iter()
+                .filter_map(|x| playlist_item(x, caps, allow, Some(false), Some(uid)))
+                .collect()
+        })
+        .unwrap_or_default();
+    if !playlists.is_empty() {
+        let my_pl = ParsedSection {
+            title: caps.lang.text("Мои плейлисты", "My playlists").to_owned(),
+            layout: "grid".to_owned(),
+            items: playlists,
+            link: Some("tab:library-playlists".to_owned()),
+        };
+        let insert_at = usize::from(!sections.is_empty());
+        sections.insert(insert_at, my_pl);
+    }
+    let reply = assemble_page(sections, caps, MAX_PAGE_SECTIONS, MAX_PAGE_ITEMS);
     save_cat_diag_then(diag, "after_cat_diag_reply", json!({"reply": reply}), lang)
 }
 
@@ -1230,7 +1274,7 @@ fn resume_explore_catalog(state: &Value, v: &Value, lang: Lang) -> Reply {
     if !summary.has_genres && sections.len() < MAX_PAGE_SECTIONS {
         sections.push(ParsedSection {
             title: caps.lang.text("Жанры", "Genres").to_owned(),
-            layout: Layout::Rows,
+            layout: "rows".to_owned(),
             items: build_genre_tiles(caps, 6),
             link: Some("list:genres".to_owned()),
         });
@@ -1238,12 +1282,12 @@ fn resume_explore_catalog(state: &Value, v: &Value, lang: Lang) -> Reply {
     if !summary.has_moods && sections.len() < MAX_PAGE_SECTIONS {
         sections.push(ParsedSection {
             title: caps.lang.text("Настроения и занятия", "Moods & activities").to_owned(),
-            layout: Layout::Rows,
+            layout: "rows".to_owned(),
             items: build_mood_tiles(caps, 5, false),
             link: Some("list:moods".to_owned()),
         });
     }
-    let reply = assemble_page(sections, caps, MAX_PAGE_SECTIONS, MAX_PAGE_ITEMS, None);
+    let reply = assemble_page(sections, caps, MAX_PAGE_SECTIONS, MAX_PAGE_ITEMS);
     save_cat_diag_then(diag, "after_cat_diag_reply", json!({"reply": reply}), lang)
 }
 
@@ -1375,7 +1419,6 @@ fn resume_catalog_block(state: &Value, v: &Value, lang: Lang) -> Reply {
         uid,
         lib.as_ref(),
         mode,
-        ("tab:explore", locale::back_explore(caps.lang)),
     );
     if all_tracks {
         apply_track_layout(&mut reply, grid_tracks(state), caps, true);
@@ -1625,7 +1668,6 @@ fn start_detail(id: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, g
         });
         if caps.links {
             reply["heading"] = json!({"title": caps.lang.text("Жанры", "Genres")});
-            reply["links"] = json!([{"id": "tab:explore", "title": locale::back_explore(caps.lang)}]);
         }
         if caps.action_labels {
             reply["action_labels"] = locale::action_labels(caps.lang);
@@ -1640,7 +1682,6 @@ fn start_detail(id: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, g
         });
         if caps.links {
             reply["heading"] = json!({"title": caps.lang.text("Настроения и занятия", "Moods & activities")});
-            reply["links"] = json!([{"id": "tab:home", "title": locale::back_home(caps.lang)}]);
         }
         if caps.action_labels {
             reply["action_labels"] = locale::action_labels(caps.lang);
@@ -1663,8 +1704,7 @@ fn start_detail(id: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, g
             "sequential": sequential, "grid_tracks": grid.to_state_value(),
             "my_lib": my_lib, "cookie_keys": cookie_keys,
             "detail_heading": title,
-            "detail_subtitle": caps.lang.text("Подборка по настроению", "Mood mix"),
-            "back_id": "list:moods", "back_title": caps.lang.text("← Настроения", "← Moods")
+            "detail_subtitle": caps.lang.text("Подборка по настроению", "Mood mix")
         });
         return call_vk_with_retry(spec, "mood_tracks_done", st, caps.lang);
     }
@@ -1680,8 +1720,7 @@ fn start_detail(id: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, g
         let st = json!({
             "uid": uid, "page": page, "caps": caps_json(caps), "sequential": sequential,
             "grid_tracks": grid.to_state_value(), "my_lib": my_lib, "cookie_keys": cookie_keys,
-            "detail_heading": caps.lang.text("Рекомендованные треки", "Recommended tracks"),
-            "back_id": "tab:explore", "back_title": locale::back_explore(caps.lang)
+            "detail_heading": caps.lang.text("Рекомендованные треки", "Recommended tracks")
         });
         return call_vk_with_retry(spec, "recs_page", st, caps.lang);
     }
@@ -1702,8 +1741,7 @@ fn start_detail(id: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, g
             "uid": uid, "page": page, "force_album": false, "caps": caps_json(caps),
             "cookie_keys": cookie_keys,
             "detail_heading": title,
-            "detail_subtitle": caps.lang.text("Плейлисты по жанру", "Genre playlists"),
-            "back_id": "list:genres", "back_title": caps.lang.text("← Жанры", "← Genres")
+            "detail_subtitle": caps.lang.text("Плейлисты по жанру", "Genre playlists")
         });
         return call_vk_with_retry(spec, "playlists_page", st, caps.lang);
     }
@@ -1721,8 +1759,7 @@ fn start_detail(id: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, g
         let st = json!({
             "uid": uid, "page": page, "caps": caps_json(caps), "sequential": sequential,
             "grid_tracks": grid.to_state_value(), "my_lib": my_lib, "cookie_keys": cookie_keys,
-            "detail_heading": caps.lang.text("Похожие треки", "Similar tracks"),
-            "back_id": "tab:home", "back_title": locale::back_home(caps.lang)
+            "detail_heading": caps.lang.text("Похожие треки", "Similar tracks")
         });
         return call_vk_with_retry(spec, "recs_page", st, caps.lang);
     }
@@ -1743,8 +1780,7 @@ fn start_detail(id: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, g
         let st = json!({
             "uid": uid, "page": page, "all_liked": false, "caps": caps_json(caps),
             "sequential": sequential, "grid_tracks": grid, "my_lib": my_lib, "cookie_keys": cookie_keys,
-            "detail_heading": caps.lang.text("Треки исполнителя", "Artist tracks"),
-            "back_id": format!("artist:{artist_id}"), "back_title": locale::back_artist(caps.lang)
+            "detail_heading": caps.lang.text("Треки исполнителя", "Artist tracks")
         });
         return call_vk_with_retry(spec, "tracks_page", st, caps.lang);
     }
@@ -1759,8 +1795,7 @@ fn start_detail(id: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, g
         );
         let st = json!({
             "uid": uid, "page": page, "force_album": true, "caps": caps_json(caps), "cookie_keys": cookie_keys,
-            "detail_heading": caps.lang.text("Релизы исполнителя", "Artist releases"),
-            "back_id": format!("artist:{artist_id}"), "back_title": locale::back_artist(caps.lang)
+            "detail_heading": caps.lang.text("Релизы исполнителя", "Artist releases")
         });
         return call_vk_with_retry(spec, "playlists_page", st, caps.lang);
     }
@@ -1782,7 +1817,7 @@ fn start_detail(id: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, g
         let st = json!({
             "uid": uid, "page": page, "all_liked": owner_id == uid, "caps": caps_json(caps),
             "sequential": sequential, "grid_tracks": grid, "my_lib": my_lib, "cookie_keys": cookie_keys,
-            "detail_heading": heading, "back_id": "tab:home", "back_title": locale::back_home(caps.lang)
+            "detail_heading": heading
         });
         return call_vk_with_retry(spec, "tracks_page", st, caps.lang);
     }
@@ -1918,7 +1953,6 @@ pub fn format_playlist_reply(state: &Value, tracks_resp: &Value, meta: Option<&V
     let mut reply = json!({"items": items, "next_cursor": more.then(|| (page + 1).to_string())});
     apply_track_layout(&mut reply, grid_tracks(state), caps, !is_album);
     if page == 0 && caps.links {
-        reply["links"] = json!([{"id": "tab:home", "title": locale::back_home(caps.lang)}]);
         if let Some(obj) = pl_obj
             && let Some(item) = playlist_item(obj, caps, allow, Some(is_album), Some(uid))
         {
@@ -1989,9 +2023,6 @@ fn resume_artist_top_albums(state: &Value, v: &Value, _lang: Lang) -> Reply {
     let mode = playback_mode(state);
     let lib = lib_from_state(state);
     let mut p = Page::default();
-    if caps.links {
-        p.link("tab:home", locale::back_home(caps.lang));
-    }
     let raw = &state["artist_data"];
     let a = if raw["artist"].is_object() { &raw["artist"] } else { raw };
     if let Some(mut item) = artist_item(a, allow)
@@ -2063,7 +2094,6 @@ fn resume_track_similar(state: &Value, v: &Value, _lang: Lang) -> Reply {
     let item = state["subject_item"].clone();
     let mut p = Page::default();
     if caps.links {
-        p.link("tab:home", locale::back_home(caps.lang));
         p.heading(item["title"].as_str().unwrap_or_default(), item["subtitle"].as_str(), item["artwork"].as_str());
         if let Some(alb_id) = item["album_id"].as_str() {
             p.link(alb_id, caps.lang.text("Открыть альбом", "Open album"));
@@ -2302,8 +2332,6 @@ fn start_search_kind(kind: &str, term: &str, uid: i64, page: u32, caps: Caps, mo
             .take(64)
             .collect();
         st["detail_heading"] = json!(title);
-        st["back_id"] = json!("tab:home");
-        st["back_title"] = json!(locale::back_home(caps.lang));
     }
     call_vk_with_retry(api_spec(method, params), "search_kind_done", st, caps.lang)
 }
