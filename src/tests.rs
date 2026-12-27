@@ -11,7 +11,7 @@ fn manifest_validates_against_honeyamp_050() {
     let raw = include_bytes!("../plugin.json");
     let manifest = Manifest::parse(raw).expect("plugin.json must validate against honeyamp d536f37");
     assert_eq!(manifest.id, "dejid9.vk-music");
-    assert_eq!(manifest.version.to_string(), "0.4.2");
+    assert_eq!(manifest.version.to_string(), "0.4.3");
     assert_eq!(manifest.runtime, honeyamp_plugins::manifest::Runtime::Wasm);
     assert!(manifest.account.is_none());
     assert_eq!(manifest.provides["honeyamp.playback"].to_string(), "1.2.0");
@@ -746,8 +746,7 @@ fn mood_mix_calls_stream_mix_audios_and_falls_back_cleanly() {
 #[test]
 fn catalog_home_response_too_large_triggers_fallback_and_saves_diag() {
     let call = start_browse("home", 334765553, 0, Caps::from_params(&json!({"locale": "ru", "links": true})), PlaybackMode::Sequential, TrackLayout::Rows, Value::Null, json!(["remixsid"])).unwrap();
-    // v0.4.2 loads proven Home playlists directly instead of blocking on catalog.getAudio.
-    assert!(call["$call"]["params"]["path"].as_str().unwrap().contains("audio.getPlaylists"));
+    assert!(call["$call"]["params"]["path"].as_str().unwrap().contains("catalog.getAudio"));
     let diag_step = resume_home_catalog(
         &call["$call"]["state"],
         &json!({"error": {"code": "response_too_large"}}),
@@ -819,4 +818,37 @@ fn catalog_home_fetches_my_playlists_when_absent_and_places_them_first() {
     honeyamp_plugins::source::Request::Browse { tab: "home".into(), cursor: None }
         .reply(page)
         .expect("home catalog page with injected My playlists must pass schema validation");
+}
+
+#[test]
+fn explore_discovers_section_id_without_url_param_and_calls_get_section() {
+    let caps = Caps::from_params(&json!({"locale": "ru", "links": true}));
+    let step1 = start_browse("explore", 334765553, 0, caps, PlaybackMode::Sequential, TrackLayout::Rows, Value::Null, json!(["remixsid"])).unwrap();
+    assert_eq!(step1["$call"]["method"], "storage.get");
+    assert_eq!(step1["$call"]["params"]["key"], EXPLORE_SEC_CACHE_KEY);
+
+    let step2 = handle(Request {
+        method: "resume".into(),
+        params: json!({"state": step1["$call"]["state"], "result": null}),
+    })
+    .unwrap();
+    assert!(step2["$call"]["params"]["path"].as_str().unwrap().contains("catalog.getAudio"));
+    assert!(step2["$call"]["params"]["form"].get("url").is_none());
+
+    let cat = json!({
+        "catalog": {
+            "sections": [
+                {"id": "sec_gen", "title": "Главная", "url": "https://vk.ru/audios334765553?section=general"},
+                {"id": "sec_exp", "title": "Обзор", "url": "https://vk.ru/audios334765553?section=explore"}
+            ]
+        }
+    });
+    let step3 = resume_explore_sec_discover(
+        &step2["$call"]["state"],
+        &json!({"result": {"status": 200, "text": json!({"response": cat}).to_string()}}),
+        Lang::Ru,
+    )
+    .unwrap();
+    assert!(step3["$call"]["params"]["path"].as_str().unwrap().contains("catalog.getSection"));
+    assert_eq!(step3["$call"]["params"]["form"]["section_id"], "sec_exp");
 }

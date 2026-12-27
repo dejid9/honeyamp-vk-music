@@ -34,11 +34,11 @@ jobs:
       - name: Build Wasm module
         run: cargo build --release --target wasm32-unknown-unknown --bin vk-music
       - name: Pack .hamp with honeyamp-plugins pack
-        run: cargo run --locked --manifest-path honeyamp/Cargo.toml -p honeyamp-plugins --example pack -- plugin.json target/wasm32-unknown-unknown/release/vk-music.wasm dejid9.vk-music-0.4.2.hamp
+        run: cargo run --locked --manifest-path honeyamp/Cargo.toml -p honeyamp-plugins --example pack -- plugin.json target/wasm32-unknown-unknown/release/vk-music.wasm dejid9.vk-music-0.4.3.hamp
       - uses: actions/upload-artifact@v7
         with:
-          name: vk-music-wasm-0.4.2
+          name: vk-music-wasm-0.4.3
           path: |
-            dejid9.vk-music-0.4.2.hamp
+            dejid9.vk-music-0.4.3.hamp
             target/wasm32-unknown-unknown/release/vk-music.wasm
           if-no-files-found: error

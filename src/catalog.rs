@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
-pub const MAX_PAGE_SECTIONS: usize = 10;
-pub const MAX_PAGE_ITEMS: usize = 95;
+pub const MAX_PAGE_SECTIONS: usize = 12;
+pub const MAX_PAGE_ITEMS: usize = 100;
 pub const MAX_PAGE_LINKS: usize = 8;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -40,6 +40,7 @@ pub struct CatalogSummary {
     pub has_my_playlists: bool,
     pub has_recent_tracks: bool,
     pub data_types: Vec<String>,
+    pub unparsed_shapes: Vec<String>,
 }
 
 impl CatalogSummary {
@@ -75,7 +76,10 @@ impl CatalogSummary {
         if !types.is_empty() {
             out.push_str(&format!(",t={types}"));
         }
-        out.chars().take(180).collect()
+        if !self.unparsed_shapes.is_empty() {
+            out.push_str(&format!(",u={}", self.unparsed_shapes.join(";")));
+        }
+        out.chars().take(240).collect()
     }
 }
 
@@ -115,11 +119,16 @@ impl<'a> Entities<'a> {
             }
         }
         let mut mixes = HashMap::new();
-        for key in ["audio_stream_mixes", "stream_mixes", "mixes"] {
+        for key in ["audio_stream_mixes", "stream_mixes", "mixes", "audio_stream_mix"] {
             if let Some(arr) = resp[key].as_array() {
                 for m in arr {
-                    if let Some(id) = m["id"].as_str().or_else(|| m["mix_id"].as_str()) {
-                        mixes.insert(id.to_owned(), m);
+                    let id_opt = m["id"]
+                        .as_str()
+                        .or_else(|| m["mix_id"].as_str())
+                        .map(str::to_owned)
+                        .or_else(|| m["id"].as_i64().map(|n| n.to_string()));
+                    if let Some(id) = id_opt {
+                        mixes.insert(id, m);
                     }
                 }
             }
@@ -177,24 +186,55 @@ fn header_title(block: &Value) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+pub fn find_explore_section_id(resp: &Value) -> Option<String> {
+    let sec_arr = resp["catalog"]["sections"].as_array()?;
+    let found = sec_arr.iter().find(|s| {
+        let url_lc = s["url"].as_str().unwrap_or_default().to_ascii_lowercase();
+        let id_lc = s["id"].as_str().unwrap_or_default().to_ascii_lowercase();
+        let title_lc = s["title"].as_str().unwrap_or_default().to_lowercase();
+        url_lc.contains("explore")
+            || id_lc.contains("explore")
+            || title_lc == "обзор"
+            || title_lc == "explore"
+            || title_lc == "discover"
+    })?;
+    found["id"].as_str().filter(|id| valid_catalog_id(id)).map(str::to_owned)
+}
+
 fn pick_section_blocks(resp: &Value, want_explore: bool) -> (usize, &[Value]) {
-    if let Some(sec_arr) = resp["catalog"]["sections"].as_array() {
-        let default_id = resp["catalog"]["default_section"].as_str();
-        let wanted_key = if want_explore { "explore" } else { "general" };
-        let picked = sec_arr
-            .iter()
-            .find(|s| {
-                s["url"].as_str().is_some_and(|u| u.contains(wanted_key))
-                    || s["id"].as_str().is_some_and(|id| id.contains(wanted_key))
-            })
-            .or_else(|| default_id.and_then(|d| sec_arr.iter().find(|s| s["id"].as_str() == Some(d))))
-            .or_else(|| sec_arr.iter().find(|s| s["blocks"].as_array().is_some_and(|b| !b.is_empty())))
-            .or_else(|| sec_arr.first());
-        let blocks = picked.and_then(|s| s["blocks"].as_array()).map(Vec::as_slice).unwrap_or_default();
-        return (sec_arr.len(), blocks);
-    }
     if let Some(blocks) = resp["section"]["blocks"].as_array() {
         return (1, blocks.as_slice());
+    }
+    if let Some(sec_arr) = resp["catalog"]["sections"].as_array() {
+        let default_id = resp["catalog"]["default_section"].as_str();
+        let picked = if want_explore {
+            sec_arr.iter().find(|s| {
+                let url_lc = s["url"].as_str().unwrap_or_default().to_ascii_lowercase();
+                let id_lc = s["id"].as_str().unwrap_or_default().to_ascii_lowercase();
+                let title_lc = s["title"].as_str().unwrap_or_default().to_lowercase();
+                url_lc.contains("explore")
+                    || id_lc.contains("explore")
+                    || title_lc == "обзор"
+                    || title_lc == "explore"
+                    || title_lc == "discover"
+            })
+        } else {
+            sec_arr.iter().find(|s| {
+                let url_lc = s["url"].as_str().unwrap_or_default().to_ascii_lowercase();
+                let id_lc = s["id"].as_str().unwrap_or_default().to_ascii_lowercase();
+                let title_lc = s["title"].as_str().unwrap_or_default().to_lowercase();
+                url_lc.contains("general")
+                    || id_lc.contains("general")
+                    || title_lc == "главная"
+                    || title_lc == "general"
+                    || title_lc == "home"
+            })
+        }
+        .or_else(|| default_id.and_then(|d| sec_arr.iter().find(|s| s["id"].as_str() == Some(d))))
+        .or_else(|| sec_arr.iter().find(|s| s["blocks"].as_array().is_some_and(|b| !b.is_empty())))
+        .or_else(|| sec_arr.first());
+        let blocks = picked.and_then(|s| s["blocks"].as_array()).map(Vec::as_slice).unwrap_or_default();
+        return (sec_arr.len(), blocks);
     }
     if let Some(blocks) = resp["blocks"].as_array() {
         return (1, blocks.as_slice());
@@ -436,10 +476,15 @@ fn parse_mix_block(block: &Value, entities: &Entities<'_>, allow: &HostAllowlist
             if out.len() >= limit {
                 break;
             }
-            if let Some(id) = m["id"].as_str().or_else(|| m["mix_id"].as_str())
+            let id_opt = m["id"]
+                .as_str()
+                .or_else(|| m["mix_id"].as_str())
+                .map(str::to_owned)
+                .or_else(|| m["id"].as_i64().map(|n| n.to_string()));
+            if let Some(id) = id_opt
                 && let Some(title) = m["title"].as_str().or_else(|| m["name"].as_str())
                 && let Some(item) = mix_station_item(
-                    id,
+                    &id,
                     title,
                     m["subtitle"].as_str(),
                     extract_artwork(m, allow),
@@ -454,17 +499,23 @@ fn parse_mix_block(block: &Value, entities: &Entities<'_>, allow: &HostAllowlist
     let ids = block["mix_ids"]
         .as_array()
         .or_else(|| block["audio_stream_mixes_ids"].as_array())
-        .or_else(|| block["stream_mixes_ids"].as_array());
+        .or_else(|| block["audio_stream_mix_ids"].as_array())
+        .or_else(|| block["stream_mixes_ids"].as_array())
+        .or_else(|| block["stream_mix_ids"].as_array());
     if let Some(arr) = ids {
         for entry in arr {
             if out.len() >= limit {
                 break;
             }
-            if let Some(id) = entry.as_str()
-                && let Some(m) = entities.mixes.get(id)
+            let id_opt = entry
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| entry.as_i64().map(|n| n.to_string()));
+            if let Some(id) = id_opt
+                && let Some(m) = entities.mixes.get(&id)
                 && let Some(title) = m["title"].as_str().or_else(|| m["name"].as_str())
                 && let Some(item) = mix_station_item(
-                    id,
+                    &id,
                     title,
                     m["subtitle"].as_str(),
                     extract_artwork(m, allow),
@@ -594,6 +645,17 @@ pub fn parse_catalog_sections(
             _ => continue,
         };
         if items.is_empty() {
+            if summary.unparsed_shapes.len() < 4
+                && let Some(obj) = block.as_object()
+            {
+                let keys: Vec<&str> = obj
+                    .keys()
+                    .map(String::as_str)
+                    .filter(|k| !matches!(*k, "id" | "data_type" | "layout" | "actions" | "meta"))
+                    .take(3)
+                    .collect();
+                summary.unparsed_shapes.push(format!("{dt}:[{}]", keys.join(",")));
+            }
             continue;
         }
         classify_summary(&mut summary, &title_lc, dt);

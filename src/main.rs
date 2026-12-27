@@ -5,7 +5,7 @@ mod vk;
 
 use catalog::{
     MAX_PAGE_ITEMS, MAX_PAGE_SECTIONS, ParsedSection, assemble_page, build_explore_fallback, build_genre_tiles,
-    build_mood_tiles, parse_block_items_page, parse_catalog_sections, vk_mix_hero,
+    build_mood_tiles, find_explore_section_id, parse_block_items_page, parse_catalog_sections, vk_mix_hero,
 };
 use honeyamp_plugin_sdk::source::{Layout, Navigation, Page};
 use honeyamp_plugin_sdk::{Request, Value, export};
@@ -34,6 +34,7 @@ const UID_CACHE_KEY: &str = "vk_uid";
 const MY_TRACKS_CACHE_KEY: &str = "my_tracks";
 const RESOLVE_DIAG_KEY: &str = "last_resolve_diag";
 const CATALOG_DIAG_KEY: &str = "last_catalog_diag";
+const EXPLORE_SEC_CACHE_KEY: &str = "explore_sec_id";
 
 type Reply = Result<Value, String>;
 
@@ -608,6 +609,8 @@ fn resume(v: &Value) -> Reply {
         "home_albums" => resume_home_albums(state, v, lang),
         "home_tracks" => resume_home_tracks(state, v, lang),
         "home_similar" => resume_home_similar(state, v, lang),
+        "explore_sec_cache" => resume_explore_sec_cache(state, v, lang),
+        "explore_sec_discover" => resume_explore_sec_discover(state, v, lang),
         "explore_catalog" => resume_explore_catalog(state, v, lang),
         "explore_fallback" => resume_explore_fallback(state, v, lang),
         "catalog_block" => resume_catalog_block(state, v, lang),
@@ -1093,22 +1096,21 @@ fn start_browse(tab: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, 
             if page != 0 {
                 return Err("Invalid cursor.".into());
             }
-            // Start directly with proven endpoints so Home always shows playlists,
-            // albums, recent tracks, Similar-to, Genres, and Moods even when `catalog.getAudio` fails.
+            // Probe proved `catalog.getAudio(owner_id, need_blocks=1, extended=1)` returns `s=5,b=25,alg,ed,fr,sim`
+            // cleanly under 512 KiB. Inject `VK Микс`, `Мои плейлисты`, and fall back seamlessly on error.
             let spec = api_spec(
-                "audio.getPlaylists",
+                "catalog.getAudio",
                 vec![
                     ("owner_id".into(), uid.to_string()),
-                    ("filters".into(), "owned,followed".into()),
-                    ("count".into(), "8".into()),
-                    ("offset".into(), "0".into()),
+                    ("need_blocks".into(), "1".into()),
+                    ("extended".into(), "1".into()),
                 ],
             );
             let st = json!({
                 "uid": uid, "caps": caps_json(caps), "sequential": sequential,
                 "grid_tracks": grid, "my_lib": my_lib, "cookie_keys": cookie_keys
             });
-            call_vk_with_retry(spec, "home_playlists", st, caps.lang)
+            call_vk_with_retry(spec, "home_catalog", st, caps.lang)
         }
         "library-tracks" => {
             let spec = api_spec(
@@ -1142,20 +1144,22 @@ fn start_browse(tab: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, 
         }
         "explore" => {
             if page == 0 {
-                // Start with reliable grouped recommendations (run `check` to probe `catalog.getAudio`).
-                let spec = api_spec(
-                    "audio.getRecommendations",
-                    vec![
-                        ("user_id".into(), uid.to_string()),
-                        ("offset".into(), "0".into()),
-                        ("count".into(), PAGE_SIZE.to_string()),
-                    ],
-                );
+                // Check cached `explore` section ID first, otherwise discover it via `catalog.getAudio`
+                // and load `catalog.getSection(section_id=...)` (never passing `url=` which threw host_error).
                 let st = json!({
+                    "op": "explore_sec_cache",
                     "uid": uid, "caps": caps_json(caps), "sequential": sequential,
-                    "grid_tracks": grid, "my_lib": my_lib, "cookie_keys": cookie_keys
+                    "grid_tracks": grid, "my_lib": my_lib, "cookie_keys": cookie_keys,
+                    "lang": lang_code(caps.lang)
                 });
-                return call_vk_with_retry(spec, "explore_fallback", st, caps.lang);
+                return Ok(json!({
+                    "$call": {
+                        "method": "storage.get",
+                        "on_error": true,
+                        "params": {"area": "cache", "key": EXPLORE_SEC_CACHE_KEY},
+                        "state": st
+                    }
+                }));
             }
             let spec = api_spec(
                 "audio.getRecommendations",
@@ -1193,6 +1197,7 @@ fn resume_home_catalog(state: &Value, v: &Value, lang: Lang) -> Reply {
     let lib = lib_from_state(state);
     let (parsed, summary) = parse_catalog_sections(&resp, false, caps, allow, uid, lib.as_ref(), mode);
     let diag = summary.to_diag_string("home");
+    let explore_sec = find_explore_section_id(&resp);
     if parsed.len() < 2 {
         return save_cat_diag_then(diag, "after_cat_diag_home_fallback", state.clone(), lang);
     }
@@ -1238,11 +1243,21 @@ fn resume_home_catalog(state: &Value, v: &Value, lang: Lang) -> Reply {
         );
         let next = json!({
             "uid": uid, "caps": state["caps"], "cookie_keys": state["cookie_keys"],
-            "sections": sections, "diag": diag
+            "sections": sections, "diag": diag, "explore_sec": explore_sec
         });
         return call_vk_with_retry(spec, "home_catalog_playlists", next, lang);
     }
     let reply = assemble_page(sections, caps, MAX_PAGE_SECTIONS, MAX_PAGE_ITEMS);
+    if let Some(sec_id) = explore_sec {
+        return Ok(json!({
+            "$call": {
+                "method": "storage.set",
+                "on_error": true,
+                "params": {"area": "cache", "key": EXPLORE_SEC_CACHE_KEY, "value": sec_id},
+                "state": {"op": "after_cat_diag_reply", "reply": reply, "lang": lang_code(lang)}
+            }
+        }));
+    }
     save_cat_diag_then(diag, "after_cat_diag_reply", json!({"reply": reply}), lang)
 }
 
@@ -1273,7 +1288,60 @@ fn resume_home_catalog_playlists(state: &Value, v: &Value, lang: Lang) -> Reply 
         sections.insert(insert_at, my_pl);
     }
     let reply = assemble_page(sections, caps, MAX_PAGE_SECTIONS, MAX_PAGE_ITEMS);
+    if let Some(sec_id) = state["explore_sec"].as_str() {
+        return Ok(json!({
+            "$call": {
+                "method": "storage.set",
+                "on_error": true,
+                "params": {"area": "cache", "key": EXPLORE_SEC_CACHE_KEY, "value": sec_id},
+                "state": {"op": "after_cat_diag_reply", "reply": reply, "lang": lang_code(lang)}
+            }
+        }));
+    }
     save_cat_diag_then(diag, "after_cat_diag_reply", json!({"reply": reply}), lang)
+}
+
+fn resume_explore_sec_cache(state: &Value, v: &Value, lang: Lang) -> Reply {
+    if v["error"].is_null()
+        && let Some(sec_id) = v["result"]["value"].as_str().filter(|s| valid_catalog_id(s))
+    {
+        let spec = api_spec(
+            "catalog.getSection",
+            vec![("section_id".into(), sec_id.to_owned()), ("need_blocks".into(), "1".into())],
+        );
+        return call_vk_with_retry(spec, "explore_catalog", state.clone(), lang);
+    }
+    let uid = state["uid"].as_i64().unwrap_or(0);
+    let spec = api_spec(
+        "catalog.getAudio",
+        vec![
+            ("owner_id".into(), uid.to_string()),
+            ("need_blocks".into(), "1".into()),
+            ("extended".into(), "1".into()),
+        ],
+    );
+    call_vk_with_retry(spec, "explore_sec_discover", state.clone(), lang)
+}
+
+fn resume_explore_sec_discover(state: &Value, v: &Value, lang: Lang) -> Reply {
+    let resp = match unwrap_http_reply(v) {
+        Ok(r) => r,
+        Err(VkError::AuthExpired) if state["refreshed"] != true => {
+            return maybe_refresh(VkError::AuthExpired, state, lang);
+        }
+        Err(e) => {
+            let diag = format!("explore_disc=err:{}", diag_err_code(&e));
+            return save_cat_diag_then(diag, "after_cat_diag_explore_fallback", state.clone(), lang);
+        }
+    };
+    if let Some(sec_id) = find_explore_section_id(&resp) {
+        let spec = api_spec(
+            "catalog.getSection",
+            vec![("section_id".into(), sec_id), ("need_blocks".into(), "1".into())],
+        );
+        return call_vk_with_retry(spec, "explore_catalog", state.clone(), lang);
+    }
+    resume_explore_catalog(state, v, lang)
 }
 
 fn start_home_classic_fallback(state: &Value, lang: Lang) -> Reply {
