@@ -9,9 +9,9 @@ use honeyamp_plugins::Manifest;
 #[test]
 fn manifest_validates_against_honeyamp_050() {
     let raw = include_bytes!("../plugin.json");
-    let manifest = Manifest::parse(raw).expect("plugin.json must validate against honeyamp d536f37");
+    let manifest = Manifest::parse(raw).expect("plugin.json must validate against honeyamp 4159465");
     assert_eq!(manifest.id, "dejid9.vk-music");
-    assert_eq!(manifest.version.to_string(), "0.4.5");
+    assert_eq!(manifest.version.to_string(), "0.4.6");
     assert_eq!(manifest.runtime, honeyamp_plugins::manifest::Runtime::Wasm);
     assert!(manifest.account.is_none());
     assert_eq!(manifest.provides["honeyamp.playback"].to_string(), "1.2.0");
@@ -860,4 +860,119 @@ fn explore_discovers_section_id_without_url_param_and_calls_get_section() {
     .unwrap();
     assert!(step3["$call"]["params"]["path"].as_str().unwrap().contains("catalog.getSection"));
     assert_eq!(step3["$call"]["params"]["form"]["section_id"], "sec_exp");
+    assert_eq!(step3["$call"]["state"]["discovered_explore_sec"], "sec_exp");
+}
+
+#[test]
+fn pl_meta_cache_skips_extra_http_call_on_page_2_and_strips_access_key() {
+    let raw_meta = json!({
+        "owner_id": 100,
+        "id": 200,
+        "access_key": "SECRET_KEY_NEVER_STORE",
+        "title": "Big Playlist",
+        "year": 2025,
+        "main_artists": [{"name": "Test Artist"}],
+        "photo": {"photo_300": "https://sun9-51.vkuserphoto.ru/cover.jpg"}
+    });
+    let sanitized = sanitize_pl_meta_for_cache(&raw_meta, HostAllowlist::global()).unwrap();
+    assert!(!sanitized.to_string().contains("SECRET_KEY_NEVER_STORE"));
+    assert_eq!(sanitized["title"], "Big Playlist");
+    assert_eq!(sanitized["artist"], "Test Artist");
+    assert_eq!(sanitized["year"], 2025);
+
+    // Cache cap enforces PL_META_CACHE_MAX.
+    let mut cache = Value::Null;
+    for i in 0..(PL_META_CACHE_MAX + 5) {
+        cache = pl_meta_cache_upsert(&cache, &format!("1:{i}"), json!({"title": format!("P{i}")}));
+    }
+    assert_eq!(cache.as_array().unwrap().len(), PL_META_CACHE_MAX);
+    assert!(pl_meta_cache_lookup(&cache, "1:0").is_none());
+    assert!(pl_meta_cache_lookup(&cache, &format!("1:{}", PL_META_CACHE_MAX + 4)).is_some());
+
+    // Page 0 of a paginated playlist reads pl_meta_cache to save metadata (no secret).
+    let st0 = json!({
+        "uid": 100, "page": 0, "pl_id": "pl:100:200", "owner_id": 100, "playlist_id": 200,
+        "is_album": false, "caps": {"locale": "ru", "links": true}, "sequential": true,
+        "tracks_resp": {"count": 100, "items": [{"owner_id": 100, "id": 1, "title": "T1", "duration": 120}]},
+        "cookie_keys": ["remixsid"]
+    });
+    let save_read = resume_pl_meta(
+        &st0,
+        &json!({"result": {"status": 200, "text": json!({"response": raw_meta}).to_string()}}),
+        Lang::Ru,
+    )
+    .unwrap();
+    assert_eq!(save_read["$call"]["method"], "storage.get");
+    assert_eq!(save_read["$call"]["params"]["key"], PL_META_CACHE_KEY);
+    assert!(!save_read["$call"]["state"]["entry"].to_string().contains("SECRET_KEY_NEVER_STORE"));
+
+    let save_write = resume_pl_meta_save_read(&save_read["$call"]["state"], &json!({"result": {"value": null}}), Lang::Ru).unwrap();
+    assert_eq!(save_write["$call"]["method"], "storage.set");
+    let saved_cache = save_write["$call"]["params"]["value"].clone();
+
+    // Page 1 checks cache first, hits, and returns tracks WITHOUT calling audio.getPlaylistById.
+    let st1 = json!({
+        "uid": 100, "page": 1, "pl_id": "pl:100:200", "owner_id": 100, "playlist_id": 200,
+        "is_album": false, "caps": {"locale": "ru", "links": true}, "sequential": true,
+        "cookie_keys": ["remixsid"]
+    });
+    let read_call = resume_pl_tracks(
+        &st1,
+        &json!({"result": {"status": 200, "text": json!({"response": {"count": 100, "items": [{"owner_id": 100, "id": 2, "title": "T2", "duration": 150}]}}).to_string()}}),
+        Lang::Ru,
+    )
+    .unwrap();
+    assert_eq!(read_call["$call"]["method"], "storage.get");
+    assert_eq!(read_call["$call"]["params"]["key"], PL_META_CACHE_KEY);
+
+    let hit_reply = resume_pl_meta_cache_read(&read_call["$call"]["state"], &json!({"result": {"value": saved_cache}}), Lang::Ru).unwrap();
+    assert!(hit_reply.get("$call").is_none(), "cache hit on page 2 must skip audio.getPlaylistById");
+    assert_eq!(hit_reply["items"][0]["artwork"], "https://sun9-51.vkuserphoto.ru/cover.jpg");
+
+    // Cache miss cleanly falls back to audio.getPlaylistById.
+    let miss_call = resume_pl_meta_cache_read(&read_call["$call"]["state"], &json!({"result": {"value": null}}), Lang::Ru).unwrap();
+    assert!(miss_call["$call"]["params"]["path"].as_str().unwrap().contains("audio.getPlaylistById"));
+}
+
+#[test]
+fn my_tracks_cold_fetch_uses_single_100_track_request() {
+    let st = json!({
+        "source_op": "search",
+        "params": {"query": "test"},
+        "uid": 334765553,
+        "cookie_keys": ["remixsid"],
+        "lang": "ru"
+    });
+    let req = after_my_tracks_cache(&st, &json!({"result": {"value": null}}), Lang::Ru).unwrap();
+    assert!(req["$call"]["params"]["path"].as_str().unwrap().contains("audio.get"));
+    assert_eq!(req["$call"]["params"]["form"]["count"], "100");
+    assert_eq!(req["$call"]["state"]["max_pages"], 1);
+}
+
+#[test]
+fn check_probe_uses_execute_and_handles_both_ok_and_error() {
+    let st = json!({"op": "check_sub_saved", "message": "Аккаунт ок.", "uid": 334765553, "cookie_keys": ["remixsid"], "lang": "ru"});
+    let exec_call = handle(Request { method: "resume".into(), params: json!({"state": st, "result": null}) }).unwrap();
+    assert!(exec_call["$call"]["params"]["path"].as_str().unwrap().contains("/method/execute?"));
+
+    let ok_resp = json!({
+        "p": 7,
+        "c": {"catalog": {"sections": [{"id": "s1", "blocks": []}]}}
+    });
+    let ok_next = handle(Request {
+        method: "resume".into(),
+        params: json!({"state": exec_call["$call"]["state"], "result": {"status": 200, "text": json!({"response": ok_resp}).to_string()}}),
+    })
+    .unwrap();
+    let msg_ok = ok_next["$call"]["state"]["message"].as_str().unwrap();
+    assert!(msg_ok.contains("[exec: ok:p=7]"), "unexpected msg: {msg_ok}");
+    assert!(msg_ok.contains("[probe: probe=ok:"), "unexpected msg: {msg_ok}");
+
+    let err_next = handle(Request {
+        method: "resume".into(),
+        params: json!({"state": exec_call["$call"]["state"], "result": {"status": 200, "text": json!({"error": {"error_code": 15}}).to_string()}}),
+    })
+    .unwrap();
+    let msg_err = err_next["$call"]["state"]["message"].as_str().unwrap();
+    assert!(msg_err.contains("[exec: err:denied]"), "unexpected msg: {msg_err}");
 }

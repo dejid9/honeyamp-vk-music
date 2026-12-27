@@ -25,13 +25,15 @@ use vk::{
 };
 
 const PAGE_SIZE: u32 = 40;
-const MY_TRACKS_FETCH_SIZE: u32 = 80;
-const MY_TRACKS_MAX_PAGES: u32 = 2;
+const MY_TRACKS_FETCH_SIZE: u32 = 100;
+const MY_TRACKS_MAX_PAGES: u32 = 1;
 const MAX_PLAYLIST_ITEMS: u32 = 100;
-const RADIO_FETCH_COUNT: u32 = 25;
+const RADIO_FETCH_COUNT: u32 = 18;
 const RADIO_MAX_EMIT: usize = 20;
 const UID_CACHE_KEY: &str = "vk_uid";
 const MY_TRACKS_CACHE_KEY: &str = "my_tracks";
+const PL_META_CACHE_KEY: &str = "pl_meta_cache";
+const PL_META_CACHE_MAX: usize = 32;
 const RESOLVE_DIAG_KEY: &str = "last_resolve_diag";
 const CATALOG_DIAG_KEY: &str = "last_catalog_diag";
 const EXPLORE_SEC_CACHE_KEY: &str = "explore_sec_id";
@@ -497,14 +499,14 @@ fn resume(v: &Value) -> Reply {
         }
         "check_sub_saved" => {
             let uid = state["uid"].as_i64().unwrap_or(0);
-            let spec = api_spec(
-                "catalog.getAudio",
-                vec![
-                    ("owner_id".into(), uid.to_string()),
-                    ("need_blocks".into(), "1".into()),
-                    ("extended".into(), "1".into()),
-                ],
-            );
+            let spec = if uid > 0 {
+                let code = format!(
+                    "return {{\"c\":API.catalog.getAudio({{\"owner_id\":{uid},\"need_blocks\":1,\"extended\":1}}),\"p\":API.audio.getPlaylists({{\"count\":1}}).count}};"
+                );
+                api_spec("execute", vec![("code".into(), code)])
+            } else {
+                api_spec("execute", vec![("code".into(), "return {\"p\":API.audio.getPlaylists({\"count\":1}).count};".into())])
+            };
             let next = json!({
                 "message": state["message"],
                 "uid": uid,
@@ -513,24 +515,33 @@ fn resume(v: &Value) -> Reply {
             call_vk_with_retry(spec, "check_cat_probe", next, lang)
         }
         "check_cat_probe" => {
-            let probe = match unwrap_http_reply(v) {
+            let (exec_tag, probe) = match unwrap_http_reply(v) {
                 Ok(resp) => {
-                    let caps = Caps::from_params(&json!({"locale": lang_code(lang), "links": true}));
-                    let (_, summary) = parse_catalog_sections(
-                        &resp,
-                        false,
-                        caps,
-                        HostAllowlist::global(),
-                        state["uid"].as_i64().unwrap_or(0),
-                        None,
-                        PlaybackMode::Sequential,
-                    );
-                    summary.to_diag_string("probe")
+                    let pl_cnt = resp["p"]
+                        .as_u64()
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "?".to_owned());
+                    let probe = if resp["c"].is_object() {
+                        let caps = Caps::from_params(&json!({"locale": lang_code(lang), "links": true}));
+                        let (_, summary) = parse_catalog_sections(
+                            &resp["c"],
+                            false,
+                            caps,
+                            HostAllowlist::global(),
+                            state["uid"].as_i64().unwrap_or(0),
+                            None,
+                            PlaybackMode::Sequential,
+                        );
+                        summary.to_diag_string("probe")
+                    } else {
+                        "probe=skip".to_owned()
+                    };
+                    (format!("ok:p={pl_cnt}"), probe)
                 }
-                Err(e) => format!("probe=err:{}", diag_err_code(&e)),
+                Err(e) => (format!("err:{}", diag_err_code(&e)), "probe=skip".to_owned()),
             };
             let base = state["message"].as_str().unwrap_or_default();
-            let msg = format!("{base}\n[probe: {probe}]");
+            let msg = format!("{base}\n[exec: {exec_tag}] [probe: {probe}]");
             Ok(json!({
                 "$call": {
                     "method": "storage.get",
@@ -621,6 +632,9 @@ fn resume(v: &Value) -> Reply {
         "recs_page" => resume_recs_page(state, v, lang),
         "pl_tracks" => resume_pl_tracks(state, v, lang),
         "pl_meta" => resume_pl_meta(state, v, lang),
+        "pl_meta_cache_read" => resume_pl_meta_cache_read(state, v, lang),
+        "pl_meta_save_read" => resume_pl_meta_save_read(state, v, lang),
+        "pl_meta_save_done" => Ok(state["reply"].clone()),
         "artist_info" => resume_artist_info(state, v, lang),
         "artist_top_tracks" => resume_artist_top_tracks(state, v, lang),
         "artist_top_albums" => resume_artist_top_albums(state, v, lang),
@@ -835,13 +849,13 @@ fn after_my_tracks_cache(state: &Value, v: &Value, lang: Lang) -> Reply {
     if skip_cold_fetch {
         return dispatch_after_cache(state);
     }
-    // Cache miss: automatically fetch user's library (up to 3 x 80 = 240 tracks)
-    // so tracks in playlists/search/explore get accurate liked marks.
+    // Cache miss: fetch the latest 100 tracks in a single request
+    // so tracks in playlists/search get accurate liked marks without wasting a second roundtrip.
     let uid = state["uid"].as_i64().unwrap_or(0);
     if uid <= 0 {
         return dispatch_after_cache(state);
     }
-    let max_pages = if state["source_op"] == "search" { 2 } else { MY_TRACKS_MAX_PAGES };
+    let max_pages = MY_TRACKS_MAX_PAGES;
     let spec = api_spec(
         "audio.get",
         vec![
@@ -1342,11 +1356,13 @@ fn resume_explore_sec_discover(state: &Value, v: &Value, lang: Lang) -> Reply {
         }
     };
     if let Some(sec_id) = find_explore_section_id(&resp) {
+        let mut next = state.clone();
+        next["discovered_explore_sec"] = json!(sec_id);
         let spec = api_spec(
             "catalog.getSection",
             vec![("section_id".into(), sec_id), ("need_blocks".into(), "1".into())],
         );
-        return call_vk_with_retry(spec, "explore_catalog", state.clone(), lang);
+        return call_vk_with_retry(spec, "explore_catalog", next, lang);
     }
     resume_explore_catalog(state, v, lang)
 }
@@ -1404,6 +1420,16 @@ fn resume_explore_catalog(state: &Value, v: &Value, lang: Lang) -> Reply {
         });
     }
     let reply = assemble_page(sections, caps, MAX_PAGE_SECTIONS, MAX_PAGE_ITEMS);
+    if let Some(sec_id) = state["discovered_explore_sec"].as_str().filter(|s| valid_catalog_id(s)) {
+        return Ok(json!({
+            "$call": {
+                "method": "storage.set",
+                "on_error": true,
+                "params": {"area": "cache", "key": EXPLORE_SEC_CACHE_KEY, "value": sec_id},
+                "state": {"op": "after_cat_diag_reply", "reply": reply, "lang": lang_code(lang)}
+            }
+        }));
+    }
     save_cat_diag_then(diag, "after_cat_diag_reply", json!({"reply": reply}), lang)
 }
 
@@ -2004,11 +2030,67 @@ fn start_detail(id: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, g
     Err("Unknown item ID.".into())
 }
 
-fn resume_pl_tracks(state: &Value, v: &Value, lang: Lang) -> Reply {
-    let resp = match unwrap_http_reply(v) {
-        Ok(r) => r,
-        Err(e) => return maybe_refresh(e, state, lang),
+fn pl_meta_cache_key(state: &Value) -> Option<String> {
+    let owner = state["owner_id"].as_i64()?;
+    let id = state["playlist_id"].as_i64()?;
+    if owner == 0 || id == 0 {
+        return None;
+    }
+    Some(format!("{owner}:{id}"))
+}
+
+fn pl_meta_cache_lookup(cache_val: &Value, key: &str) -> Option<Value> {
+    let entries = cache_val.as_array()?;
+    entries
+        .iter()
+        .rev()
+        .find(|e| e["k"].as_str() == Some(key))
+        .and_then(|e| e.get("m").filter(|m| m["title"].as_str().is_some_and(|t| !t.is_empty())).cloned())
+}
+
+fn pl_meta_cache_upsert(cache_val: &Value, key: &str, entry: Value) -> Value {
+    let mut list: Vec<Value> = cache_val
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["k"].as_str().is_some_and(|k| k != key) && e["m"].is_object())
+        .cloned()
+        .collect();
+    list.push(json!({"k": key, "m": entry}));
+    if list.len() > PL_META_CACHE_MAX {
+        let drop_n = list.len() - PL_META_CACHE_MAX;
+        list.drain(0..drop_n);
+    }
+    Value::Array(list)
+}
+
+fn sanitize_pl_meta_for_cache(meta: &Value, allow: HostAllowlist) -> Option<Value> {
+    let pl_obj = if meta["playlist"].is_object() {
+        &meta["playlist"]
+    } else if meta["id"].is_number() {
+        meta
+    } else {
+        return None;
     };
+    let title = pl_obj["title"].as_str().map(clean).filter(|s| !s.is_empty())?;
+    let mut out = json!({"title": title});
+    if let Some(art) = mapping::extract_artwork(pl_obj, allow) {
+        out["artwork"] = json!(art);
+    }
+    if let Some(year) = pl_obj["year"].as_u64().and_then(|y| u16::try_from(y).ok()) {
+        out["year"] = json!(year);
+    }
+    if let Some(artist) = pl_obj["main_artists"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(|a| a["name"].as_str().map(clean)).collect::<Vec<_>>().join(", "))
+        .filter(|s| !s.is_empty())
+    {
+        out["artist"] = json!(artist);
+    }
+    Some(out)
+}
+
+fn fetch_pl_meta_call(state: &Value, tracks_resp: Value, lang: Lang) -> Reply {
     let mut params = vec![
         ("owner_id".into(), state["owner_id"].as_i64().unwrap_or(0).to_string()),
         ("playlist_id".into(), state["playlist_id"].as_i64().unwrap_or(0).to_string()),
@@ -2017,16 +2099,97 @@ fn resume_pl_tracks(state: &Value, v: &Value, lang: Lang) -> Reply {
         params.push(("access_key".into(), k.to_owned()));
     }
     let mut next = state.clone();
-    next["tracks_resp"] = resp;
+    next["tracks_resp"] = tracks_resp;
     call_vk_with_retry(api_spec("audio.getPlaylistById", params), "pl_meta", next, lang)
 }
 
-fn resume_pl_meta(state: &Value, v: &Value, _lang: Lang) -> Reply {
+fn resume_pl_tracks(state: &Value, v: &Value, lang: Lang) -> Reply {
+    let resp = match unwrap_http_reply(v) {
+        Ok(r) => r,
+        Err(e) => return maybe_refresh(e, state, lang),
+    };
+    let page = state["page"].as_u64().unwrap_or(0);
+    if page > 0 && pl_meta_cache_key(state).is_some() {
+        let mut next = state.clone();
+        next["op"] = json!("pl_meta_cache_read");
+        next["tracks_resp"] = resp;
+        next["lang"] = json!(lang_code(lang));
+        return Ok(json!({
+            "$call": {
+                "method": "storage.get",
+                "on_error": true,
+                "params": {"area": "cache", "key": PL_META_CACHE_KEY},
+                "state": next
+            }
+        }));
+    }
+    fetch_pl_meta_call(state, resp, lang)
+}
+
+fn resume_pl_meta_cache_read(state: &Value, v: &Value, lang: Lang) -> Reply {
+    if v["error"].is_null()
+        && let Some(key) = pl_meta_cache_key(state)
+        && let Some(cached) = pl_meta_cache_lookup(&v["result"]["value"], &key)
+    {
+        return Ok(format_playlist_reply_with_cache(state, &state["tracks_resp"], None, Some(&cached)));
+    }
+    fetch_pl_meta_call(state, state["tracks_resp"].clone(), lang)
+}
+
+fn resume_pl_meta(state: &Value, v: &Value, lang: Lang) -> Reply {
     let meta = unwrap_http_reply(v).ok();
-    Ok(format_playlist_reply(state, &state["tracks_resp"], meta.as_ref()))
+    let reply = format_playlist_reply(state, &state["tracks_resp"], meta.as_ref());
+    if state["page"].as_u64().unwrap_or(0) == 0
+        && reply["next_cursor"].is_string()
+        && let Some(key) = pl_meta_cache_key(state)
+        && let Some(raw_meta) = meta.as_ref()
+        && let Some(entry) = sanitize_pl_meta_for_cache(raw_meta, HostAllowlist::global())
+    {
+        return Ok(json!({
+            "$call": {
+                "method": "storage.get",
+                "on_error": true,
+                "params": {"area": "cache", "key": PL_META_CACHE_KEY},
+                "state": {
+                    "op": "pl_meta_save_read",
+                    "cache_key": key,
+                    "entry": entry,
+                    "reply": reply,
+                    "lang": lang_code(lang)
+                }
+            }
+        }));
+    }
+    Ok(reply)
+}
+
+fn resume_pl_meta_save_read(state: &Value, v: &Value, lang: Lang) -> Reply {
+    let reply = state["reply"].clone();
+    let Some(key) = state["cache_key"].as_str() else {
+        return Ok(reply);
+    };
+    let existing = if v["error"].is_null() { &v["result"]["value"] } else { &Value::Null };
+    let updated = pl_meta_cache_upsert(existing, key, state["entry"].clone());
+    Ok(json!({
+        "$call": {
+            "method": "storage.set",
+            "on_error": true,
+            "params": {"area": "cache", "key": PL_META_CACHE_KEY, "value": updated},
+            "state": {"op": "pl_meta_save_done", "reply": reply, "lang": lang_code(lang)}
+        }
+    }))
 }
 
 pub fn format_playlist_reply(state: &Value, tracks_resp: &Value, meta: Option<&Value>) -> Value {
+    format_playlist_reply_with_cache(state, tracks_resp, meta, None)
+}
+
+fn format_playlist_reply_with_cache(
+    state: &Value,
+    tracks_resp: &Value,
+    meta: Option<&Value>,
+    cached_meta: Option<&Value>,
+) -> Value {
     let caps = Caps::from_params(&state["caps"]);
     let allow = HostAllowlist::global();
     let uid = state["uid"].as_i64().unwrap_or(0);
@@ -2045,15 +2208,26 @@ pub fn format_playlist_reply(state: &Value, tracks_resp: &Value, meta: Option<&V
             None
         }
     });
-    let title = pl_obj.and_then(|v| v["title"].as_str()).map(clean).unwrap_or_default();
-    let artwork = pl_obj.and_then(|v| mapping::extract_artwork(v, allow));
-    let year = pl_obj.and_then(|v| v["year"].as_u64()).and_then(|y| u16::try_from(y).ok());
-    let album_artist = pl_obj.and_then(|v| {
-        v["main_artists"]
-            .as_array()
-            .map(|arr| arr.iter().filter_map(|a| a["name"].as_str().map(clean)).collect::<Vec<_>>().join(", "))
-            .filter(|s| !s.is_empty())
-    });
+    let (title, artwork, year, album_artist) = if let Some(obj) = pl_obj {
+        (
+            obj["title"].as_str().map(clean).unwrap_or_default(),
+            mapping::extract_artwork(obj, allow),
+            obj["year"].as_u64().and_then(|y| u16::try_from(y).ok()),
+            obj["main_artists"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(|a| a["name"].as_str().map(clean)).collect::<Vec<_>>().join(", "))
+                .filter(|s| !s.is_empty()),
+        )
+    } else if let Some(c) = cached_meta {
+        (
+            c["title"].as_str().map(str::to_owned).unwrap_or_default(),
+            c["artwork"].as_str().map(str::to_owned),
+            c["year"].as_u64().and_then(|y| u16::try_from(y).ok()),
+            c["artist"].as_str().map(str::to_owned),
+        )
+    } else {
+        (String::new(), None, None, None)
+    };
     let override_info = (!title.is_empty()).then_some(AlbumOverride {
         id: pl_id,
         title: title.as_str(),
