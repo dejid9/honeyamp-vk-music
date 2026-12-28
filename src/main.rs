@@ -82,6 +82,49 @@ impl MyLibrary {
         }
     }
 
+    fn extend_from_owned_rows(&mut self, rows: &[Value], uid: i64) {
+        if uid <= 0 {
+            return;
+        }
+        for raw in rows {
+            if raw["owner_id"].as_i64() == Some(uid)
+                && let Some(i) = raw["id"].as_u64()
+            {
+                self.keys.insert((uid, i));
+                if let Some(fp) = track_fingerprint(raw) {
+                    self.fps.insert(fp);
+                }
+            }
+        }
+    }
+
+    fn extend_from_compact_exec(&mut self, resp: &Value) -> bool {
+        let (Some(owners), Some(ids)) = (resp["o"].as_array(), resp["i"].as_array()) else {
+            return false;
+        };
+        if owners.len() != ids.len() {
+            return false;
+        }
+        let artists = resp["a"].as_array().filter(|a| a.len() == owners.len());
+        let titles = resp["t"].as_array().filter(|a| a.len() == owners.len());
+        let durs = resp["d"].as_array().filter(|a| a.len() == owners.len());
+        for idx in 0..owners.len() {
+            if let (Some(o), Some(i)) = (owners[idx].as_i64(), ids[idx].as_u64()) {
+                self.keys.insert((o, i));
+            }
+            if let (Some(a_arr), Some(t_arr), Some(d_arr)) = (artists, titles, durs)
+                && let (Some(artist), Some(title), Some(dur)) =
+                    (a_arr[idx].as_str(), t_arr[idx].as_str(), d_arr[idx].as_u64())
+            {
+                let synth = json!({"artist": artist, "title": title, "duration": dur});
+                if let Some(fp) = track_fingerprint(&synth) {
+                    self.fps.insert(fp);
+                }
+            }
+        }
+        true
+    }
+
     fn contains_track(&self, raw: &Value) -> bool {
         if let (Some(o), Some(i)) = (raw["owner_id"].as_i64(), raw["id"].as_u64())
             && self.keys.contains(&(o, i))
@@ -441,6 +484,7 @@ fn resume(v: &Value) -> Reply {
         }
         "after_uid_saved" => dispatch_with_uid(&state["next"]),
         "after_my_tracks_cache" => after_my_tracks_cache(state, v, lang),
+        "after_my_tracks_exec" => after_my_tracks_exec(state, v, lang),
         "after_my_tracks_page" => after_my_tracks_page(state, v, lang),
         "after_my_tracks_saved" => dispatch_after_cache(&state["next"]),
         "check_user" => {
@@ -638,6 +682,7 @@ fn resume(v: &Value) -> Reply {
         "pl_meta_cache_read" => resume_pl_meta_cache_read(state, v, lang),
         "pl_meta_save_read" => resume_pl_meta_save_read(state, v, lang),
         "pl_meta_save_done" => Ok(state["reply"].clone()),
+        "artist_exec_done" => resume_artist_exec(state, v, lang),
         "artist_info" => resume_artist_info(state, v, lang),
         "artist_top_tracks" => resume_artist_top_tracks(state, v, lang),
         "artist_top_albums" => resume_artist_top_albums(state, v, lang),
@@ -645,10 +690,12 @@ fn resume(v: &Value) -> Reply {
         "track_similar" => resume_track_similar(state, v, lang),
         "coll_playlists" => resume_coll_playlists(state, v, lang),
         "coll_tracks" => resume_coll_tracks(state, v, lang),
+        "mixed_exec_done" => resume_mixed_exec(state, v, lang),
         "mixed_tracks" => resume_mixed_step(state, v, lang, "track"),
         "mixed_albums" => resume_mixed_step(state, v, lang, "album"),
         "mixed_artists" => resume_mixed_step(state, v, lang, "artist"),
         "mixed_playlists" => resume_mixed_step(state, v, lang, "playlist"),
+        "search_kind_exec_done" => resume_search_kind_exec(state, v, lang),
         "search_kind_done" => resume_search_kind(state, v, lang),
         "metadata_done" => resume_metadata(state, v, lang),
         "resolve_done" => resume_resolve(state, v, lang),
@@ -853,13 +900,44 @@ fn after_my_tracks_cache(state: &Value, v: &Value, lang: Lang) -> Reply {
     if skip_cold_fetch {
         return dispatch_after_cache(state);
     }
-    // Cache miss: fetch the latest 100 tracks in a single request
-    // so tracks in playlists/search get accurate liked marks without wasting a second roundtrip.
+    // Cache miss: fetch up to 1000 slim tracks in ONE `execute` call using VKScript `@.` slice projection
+    // (no loops, ~55 KiB payload, zero URLs/tokens). Falls back to `audio.get(count=100)` if `execute` fails.
     let uid = state["uid"].as_i64().unwrap_or(0);
     if uid <= 0 {
         return dispatch_after_cache(state);
     }
-    let max_pages = MY_TRACKS_MAX_PAGES;
+    let code = format!(
+        "var r=API.audio.get({{\"owner_id\":{uid},\"offset\":0,\"count\":500}});var x=r.items;var o=x@.owner_id;var i=x@.id;var a=x@.artist;var t=x@.title;var d=x@.duration;if(r.count>500){{var r2=API.audio.get({{\"owner_id\":{uid},\"offset\":500,\"count\":500}});var y=r2.items;o=o+y@.owner_id;i=i+y@.id;a=a+y@.artist;t=t+y@.title;d=d+y@.duration;}}return {{\"c\":r.count,\"o\":o,\"i\":i,\"a\":a,\"t\":t,\"d\":d}};"
+    );
+    let fetch_state = json!({
+        "next": state,
+        "uid": uid,
+        "cookie_keys": state["cookie_keys"]
+    });
+    call_vk_with_retry(api_spec("execute", vec![("code".into(), code)]), "after_my_tracks_exec", fetch_state, lang)
+}
+
+fn after_my_tracks_exec(state: &Value, v: &Value, lang: Lang) -> Reply {
+    let mut next = state["next"].clone();
+    if let Ok(resp) = unwrap_http_reply(v) {
+        let mut lib = MyLibrary::default();
+        if lib.extend_from_compact_exec(&resp) {
+            let val = lib.to_cache_value();
+            next["my_lib"] = val.clone();
+            return Ok(json!({
+                "$call": {
+                    "method": "storage.set",
+                    "on_error": true,
+                    "params": {"area": "cache", "key": MY_TRACKS_CACHE_KEY, "value": val},
+                    "state": {"op": "after_my_tracks_saved", "next": next, "lang": lang_code(lang)}
+                }
+            }));
+        }
+    }
+    let uid = state["uid"].as_i64().unwrap_or(0);
+    if uid <= 0 {
+        return dispatch_after_cache(&next);
+    }
     let spec = api_spec(
         "audio.get",
         vec![
@@ -869,10 +947,10 @@ fn after_my_tracks_cache(state: &Value, v: &Value, lang: Lang) -> Reply {
         ],
     );
     let fetch_state = json!({
-        "next": state,
+        "next": next,
         "uid": uid,
         "fetch_page": 0,
-        "max_pages": max_pages,
+        "max_pages": MY_TRACKS_MAX_PAGES,
         "acc": {"keys": [], "fps": []},
         "cookie_keys": state["cookie_keys"]
     });
@@ -2046,12 +2124,15 @@ fn start_detail(id: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, g
             });
             return call_vk_with_retry(spec, "tracks_page", st, caps.lang);
         }
-        let spec = api_spec("audio.getArtistById", vec![("artist_id".into(), artist_id.to_owned())]);
+        let aid_lit = serde_json::to_string(artist_id).unwrap_or_else(|_| "\"\"".into());
+        let code = format!(
+            "return {{\"info\":API.audio.getArtistById({{\"artist_id\":{aid_lit}}}),\"tracks\":API.audio.getAudiosByArtist({{\"artist_id\":{aid_lit},\"offset\":0,\"count\":10}}),\"albums\":API.audio.getAlbumsByArtist({{\"artist_id\":{aid_lit},\"offset\":0,\"count\":10}})}};"
+        );
         let st = json!({
             "uid": uid, "artist_id": artist_id, "caps": caps_json(caps),
             "sequential": sequential, "my_lib": my_lib, "cookie_keys": cookie_keys
         });
-        return call_vk_with_retry(spec, "artist_info", st, caps.lang);
+        return call_vk_with_retry(api_spec("execute", vec![("code".into(), code)]), "artist_exec_done", st, caps.lang);
     }
     Err("Unknown item ID.".into())
 }
@@ -2315,6 +2396,34 @@ fn format_playlist_reply_with_cache(
     reply
 }
 
+fn resume_artist_exec(state: &Value, v: &Value, lang: Lang) -> Reply {
+    match unwrap_http_reply(v) {
+        Ok(resp) if resp.is_object() => {
+            let mut next = state.clone();
+            next["artist_data"] = if resp["info"].is_object() { resp["info"].clone() } else { Value::Null };
+            next["tracks_data"] = if resp["tracks"].is_object() || resp["tracks"].is_array() {
+                resp["tracks"].clone()
+            } else {
+                Value::Null
+            };
+            let albums_val = if resp["albums"].is_object() || resp["albums"].is_array() {
+                json!({"result": {"status": 200, "text": json!({"response": resp["albums"]}).to_string()}})
+            } else {
+                json!({"result": {"status": 200, "text": json!({"response": []}).to_string()}})
+            };
+            resume_artist_top_albums(&next, &albums_val, lang)
+        }
+        Err(VkError::AuthExpired) if state["refreshed"] != true => {
+            maybe_refresh(VkError::AuthExpired, state, lang)
+        }
+        _ => {
+            let artist_id = state["artist_id"].as_str().unwrap_or_default();
+            let spec = api_spec("audio.getArtistById", vec![("artist_id".into(), artist_id.to_owned())]);
+            call_vk_with_retry(spec, "artist_info", state.clone(), lang)
+        }
+    }
+}
+
 fn resume_artist_info(state: &Value, v: &Value, lang: Lang) -> Reply {
     let artist_data = match unwrap_http_reply(v) {
         Ok(r) => r,
@@ -2491,20 +2600,15 @@ fn start_search(query: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode
         return start_search_kind(prefix, rest.trim(), uid, page, caps, mode, grid, my_lib, cookie_keys, false);
     }
     if caps.links && page == 0 {
-        let spec = api_spec(
-            "audio.search",
-            vec![
-                ("q".into(), query.to_owned()),
-                ("offset".into(), "0".into()),
-                ("count".into(), "6".into()),
-                ("auto_complete".into(), "1".into()),
-            ],
+        let q_lit = serde_json::to_string(query).unwrap_or_else(|_| "\"\"".into());
+        let code = format!(
+            "return {{\"t\":API.audio.search({{\"q\":{q_lit},\"offset\":0,\"count\":6,\"auto_complete\":1}}),\"own\":API.audio.search({{\"q\":{q_lit},\"offset\":0,\"count\":30,\"search_own\":1}}),\"a\":API.audio.searchAlbums({{\"q\":{q_lit},\"offset\":0,\"count\":5}}),\"r\":API.audio.searchArtists({{\"q\":{q_lit},\"offset\":0,\"count\":5}}),\"p\":API.audio.searchPlaylists({{\"q\":{q_lit},\"offset\":0,\"count\":5}})}};"
         );
         let st = json!({
             "uid": uid, "query": query, "caps": caps_json(caps), "sequential": sequential,
             "my_lib": my_lib, "groups": {}, "cookie_keys": cookie_keys
         });
-        return call_vk_with_retry(spec, "mixed_tracks", st, caps.lang);
+        return call_vk_with_retry(api_spec("execute", vec![("code".into(), code)]), "mixed_exec_done", st, caps.lang);
     }
     start_search_kind("track", query, uid, page, caps, mode, grid, my_lib, cookie_keys, false)
 }
@@ -2559,6 +2663,55 @@ fn resume_coll_tracks(state: &Value, v: &Value, _lang: Lang) -> Reply {
         reply["action_labels"] = locale::action_labels(caps.lang);
     }
     Ok(reply)
+}
+
+fn resume_mixed_exec(state: &Value, v: &Value, lang: Lang) -> Reply {
+    let query = state["query"].as_str().unwrap_or_default().to_owned();
+    let resp = match unwrap_http_reply(v) {
+        Ok(r) if r.is_object() => r,
+        Err(VkError::AuthExpired) if state["refreshed"] != true => {
+            return maybe_refresh(VkError::AuthExpired, state, lang);
+        }
+        _ => {
+            let spec = api_spec(
+                "audio.search",
+                vec![
+                    ("q".into(), query),
+                    ("offset".into(), "0".into()),
+                    ("count".into(), "6".into()),
+                    ("auto_complete".into(), "1".into()),
+                ],
+            );
+            return call_vk_with_retry(spec, "mixed_tracks", state.clone(), lang);
+        }
+    };
+    let caps = Caps::from_params(&state["caps"]);
+    let allow = HostAllowlist::global();
+    let uid = state["uid"].as_i64().unwrap_or(0);
+    let mode = playback_mode(state);
+    let mut lib = lib_from_state(state).unwrap_or_default();
+    let own_ok = resp.get("own").is_some_and(|v| v.is_object() || v.is_array());
+    if own_ok {
+        lib.extend_from_owned_rows(vk_rows(&resp["own"]), uid);
+    }
+    let has_lib = own_ok || !lib.keys.is_empty() || !lib.fps.is_empty() || state["my_lib"].is_object();
+    let lib_ref = has_lib.then_some(&lib);
+    let mut groups = json!({});
+    for (field, kind) in [("t", "track"), ("a", "album"), ("r", "artist"), ("p", "playlist")] {
+        if resp.get(field).is_some_and(|v| v.is_object() || v.is_array()) {
+            let items: Vec<Value> = vk_rows(&resp[field])
+                .iter()
+                .filter_map(|x| match kind {
+                    "track" => track_item_mode(x, caps, allow, membership(x, lib_ref), None, None, mode),
+                    "album" => playlist_item(x, caps, allow, Some(true), Some(uid)),
+                    "artist" => artist_item(x, allow),
+                    _ => playlist_item(x, caps, allow, Some(false), Some(uid)),
+                })
+                .collect();
+            groups[kind] = Value::Array(items);
+        }
+    }
+    Ok(finish_mixed(&groups, &query, caps))
 }
 
 fn resume_mixed_step(state: &Value, v: &Value, lang: Lang, kind: &str) -> Reply {
@@ -2664,7 +2817,42 @@ fn start_search_kind(kind: &str, term: &str, uid: i64, page: u32, caps: Caps, mo
             .collect();
         st["detail_heading"] = json!(title);
     }
+    if matches!(kind, "track" | "lyrics") && page == 0 {
+        let q_lit = serde_json::to_string(term).unwrap_or_else(|_| "\"\"".into());
+        let extra = if kind == "lyrics" { ",\"lyrics\":1" } else { ",\"auto_complete\":1" };
+        let code = format!(
+            "return {{\"main\":API.audio.search({{\"q\":{q_lit},\"offset\":0,\"count\":{PAGE_SIZE}{extra}}}),\"own\":API.audio.search({{\"q\":{q_lit},\"offset\":0,\"count\":40,\"search_own\":1}})}};"
+        );
+        st["fallback_spec"] = api_spec(method, params);
+        return call_vk_with_retry(api_spec("execute", vec![("code".into(), code)]), "search_kind_exec_done", st, caps.lang);
+    }
     call_vk_with_retry(api_spec(method, params), "search_kind_done", st, caps.lang)
+}
+
+fn resume_search_kind_exec(state: &Value, v: &Value, lang: Lang) -> Reply {
+    let resp = match unwrap_http_reply(v) {
+        Ok(r) if r.is_object() && (r["main"].is_object() || r["main"].is_array()) => r,
+        Err(VkError::AuthExpired) if state["refreshed"] != true => {
+            return maybe_refresh(VkError::AuthExpired, state, lang);
+        }
+        _ => {
+            if let Some(spec) = state.get("fallback_spec").filter(|s| s.is_object()) {
+                return call_vk_with_retry(spec.clone(), "search_kind_done", state.clone(), lang);
+            }
+            return Err(VkError::InvalidResponse.message(lang));
+        }
+    };
+    let uid = state["uid"].as_i64().unwrap_or(0);
+    let mut lib = lib_from_state(state).unwrap_or_default();
+    if resp.get("own").is_some_and(|o| o.is_object() || o.is_array()) {
+        lib.extend_from_owned_rows(vk_rows(&resp["own"]), uid);
+    }
+    let mut next = state.clone();
+    if !lib.keys.is_empty() || !lib.fps.is_empty() {
+        next["my_lib"] = lib.to_cache_value();
+    }
+    let main_reply = json!({"result": {"status": 200, "text": json!({"response": resp["main"]}).to_string()}});
+    resume_search_kind(&next, &main_reply, lang)
 }
 
 fn resume_search_kind(state: &Value, v: &Value, lang: Lang) -> Reply {

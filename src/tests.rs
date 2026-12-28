@@ -11,7 +11,7 @@ fn manifest_validates_against_honeyamp_050() {
     let raw = include_bytes!("../plugin.json");
     let manifest = Manifest::parse(raw).expect("plugin.json must validate against honeyamp 525149e2");
     assert_eq!(manifest.id, "dejid9.vk-music");
-    assert_eq!(manifest.version.to_string(), "0.4.9");
+    assert_eq!(manifest.version.to_string(), "0.4.10");
     assert_eq!(manifest.runtime, honeyamp_plugins::manifest::Runtime::Wasm);
     assert!(manifest.account.is_none());
     assert_eq!(manifest.provides["honeyamp.playback"].to_string(), "1.2.0");
@@ -941,7 +941,7 @@ fn pl_meta_cache_skips_extra_http_call_on_page_2_and_strips_access_key() {
 }
 
 #[test]
-fn my_tracks_cold_fetch_uses_single_100_track_request() {
+fn my_tracks_cold_fetch_uses_execute_projection_with_100_track_fallback() {
     let st = json!({
         "source_op": "search",
         "params": {"query": "test"},
@@ -950,9 +950,95 @@ fn my_tracks_cold_fetch_uses_single_100_track_request() {
         "lang": "ru"
     });
     let req = after_my_tracks_cache(&st, &json!({"result": {"value": null}}), Lang::Ru).unwrap();
-    assert!(req["$call"]["params"]["path"].as_str().unwrap().contains("audio.get"));
-    assert_eq!(req["$call"]["params"]["form"]["count"], "100");
-    assert_eq!(req["$call"]["state"]["max_pages"], 1);
+    assert!(req["$call"]["params"]["path"].as_str().unwrap().contains("/method/execute?"));
+    assert_eq!(req["$call"]["state"]["op"], "after_my_tracks_exec");
+    let code = req["$call"]["params"]["form"]["code"].as_str().unwrap();
+    assert!(code.contains("x@.owner_id") && !code.contains("x@.subtitle"), "must avoid misaligned optional field projection");
+
+    // Compact execute response caches both keys and fingerprints.
+    let exec_resp = json!({
+        "c": 1,
+        "o": [334765553],
+        "i": [777],
+        "a": ["Vylet"],
+        "t": ["BONNIE"],
+        "d": [262]
+    });
+    let saved = after_my_tracks_exec(
+        &req["$call"]["state"],
+        &json!({"result": {"status": 200, "text": json!({"response": exec_resp}).to_string()}}),
+        Lang::Ru,
+    )
+    .unwrap();
+    assert_eq!(saved["$call"]["method"], "storage.set");
+    assert_eq!(saved["$call"]["params"]["key"], MY_TRACKS_CACHE_KEY);
+    let lib = MyLibrary::from_cache_value(&saved["$call"]["params"]["value"]).unwrap();
+    assert!(lib.contains_track(&json!({"owner_id": -173135991, "id": 999, "artist": "Vylet", "title": "BONNIE", "duration": 262})));
+
+    // Execute failure falls back cleanly to single 100-track audio.get call.
+    let fb = after_my_tracks_exec(
+        &req["$call"]["state"],
+        &json!({"result": {"status": 200, "text": json!({"error": {"error_code": 15}}).to_string()}}),
+        Lang::Ru,
+    )
+    .unwrap();
+    assert!(fb["$call"]["params"]["path"].as_str().unwrap().contains("audio.get"));
+    assert_eq!(fb["$call"]["params"]["form"]["count"], "100");
+    assert_eq!(fb["$call"]["state"]["max_pages"], 1);
+}
+
+#[test]
+fn search_exec_merges_search_own_for_accurate_hearts_and_falls_back() {
+    let caps = Caps::from_params(&json!({"locale": "ru", "links": true, "item_actions": true, "queue_metadata": true}));
+    let req = start_search("BONNIE", 334765553, 0, caps, PlaybackMode::Auto, TrackLayout::Rows, Value::Null, json!(["remixsid"])).unwrap();
+    assert!(req["$call"]["params"]["path"].as_str().unwrap().contains("/method/execute?"));
+    assert_eq!(req["$call"]["state"]["op"], "mixed_exec_done");
+
+    let catalog_hit = json!({"owner_id": -173135991, "id": 456240539, "artist": "Vylet", "title": "BONNIE", "duration": 262, "is_licensed": true});
+    let catalog_miss = json!({"owner_id": -173135991, "id": 456240540, "artist": "Other", "title": "NOT SAVED", "duration": 180, "is_licensed": true});
+    let owned_clone = json!({"owner_id": 334765553, "id": 888, "artist": "Vylet", "title": "BONNIE", "duration": 262, "is_licensed": true});
+    let bogus_non_owned = json!({"owner_id": 999999, "id": 777, "artist": "Other", "title": "NOT SAVED", "duration": 180, "is_licensed": true});
+    let exec_resp = json!({
+        "t": {"count": 2, "items": [catalog_hit.clone(), catalog_miss.clone()]},
+        "own": {"count": 2, "items": [owned_clone.clone(), bogus_non_owned]},
+        "a": {"count": 0, "items": []},
+        "r": {"count": 0, "items": []},
+        "p": {"count": 0, "items": []}
+    });
+    let page = resume_mixed_exec(
+        &req["$call"]["state"],
+        &json!({"result": {"status": 200, "text": json!({"response": exec_resp}).to_string()}}),
+        Lang::Ru,
+    )
+    .unwrap();
+    assert_eq!(page["items"][0]["liked"], true, "owned clone via search_own must light up heart on catalog copy");
+    assert_eq!(page["items"][1]["liked"], false, "non-owned row in search_own must NOT falsely light up heart");
+
+    // Fallback to sequential mixed_tracks if execute errors.
+    let fb = resume_mixed_exec(
+        &req["$call"]["state"],
+        &json!({"result": {"status": 200, "text": json!({"error": {"error_code": 15}}).to_string()}}),
+        Lang::Ru,
+    )
+    .unwrap();
+    assert_eq!(fb["$call"]["state"]["op"], "mixed_tracks");
+
+    // Track category search also batches search_own on page 0.
+    let kreq = start_search_kind("track", "BONNIE", 334765553, 0, caps, PlaybackMode::Auto, TrackLayout::Rows, Value::Null, json!(["remixsid"]), false).unwrap();
+    assert_eq!(kreq["$call"]["state"]["op"], "search_kind_exec_done");
+    let kpage = resume_search_kind_exec(
+        &kreq["$call"]["state"],
+        &json!({"result": {"status": 200, "text": json!({"response": {"main": {"count": 2, "items": [catalog_hit, catalog_miss]}, "own": {"count": 1, "items": [owned_clone]}}}).to_string()}}),
+        Lang::Ru,
+    )
+    .unwrap();
+    assert_eq!(kpage["items"][0]["liked"], true);
+    assert_eq!(kpage["items"][1]["liked"], false);
+
+    // Artist page batches info + tracks + albums in one execute call.
+    let areq = start_detail("artist:777", 334765553, 0, caps, PlaybackMode::Auto, TrackLayout::Rows, Value::Null, json!(["remixsid"])).unwrap();
+    assert_eq!(areq["$call"]["state"]["op"], "artist_exec_done");
+    assert!(areq["$call"]["params"]["path"].as_str().unwrap().contains("/method/execute?"));
 }
 
 #[test]
