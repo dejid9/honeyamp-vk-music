@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "vk-login-helper"
+version = "0.2.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[[bin]]
+name = "vk-login-helper"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+clipboard-win = "5"
+tao = "0.32"
+wry = "0.50"
