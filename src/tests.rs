@@ -1208,8 +1208,9 @@ fn catalog_adds_artist_mix_owners_albums_banners_and_folds_overflow() {
     let page = assemble_page(many, caps, MAX_PAGE_SECTIONS, MAX_PAGE_ITEMS);
     assert_eq!(page["sections"].as_array().unwrap().len(), MAX_PAGE_SECTIONS);
     assert_eq!(page["sections"][11]["title"], "Ещё разделы");
-    assert_eq!(page["sections"][11]["items"].as_array().unwrap().len(), 4);
-    assert_eq!(page["sections"][11]["items"][0]["id"], "cat:blk_11");
+    assert_eq!(page["items"].as_array().unwrap().len(), 15);
+    assert_eq!(page["items"][11]["id"], "cat:blk_11");
+    assert_eq!(page["items"][14]["id"], "cat:blk_14");
     honeyamp_plugins::source::Request::Browse { tab: "explore".into(), cursor: None }
         .reply(page)
         .expect("explore page with overflow section must pass honeyamp schema validation");
