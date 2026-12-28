@@ -1586,7 +1586,8 @@ fn caps_json(caps: Caps) -> Value {
         "release_metadata": caps.release_metadata,
         "download_metadata": caps.download_metadata,
         "known_liked": caps.known_liked,
-        "track_columns": caps.track_columns
+        "track_columns": caps.track_columns,
+        "buffered_audio": caps.buffered_audio
     })
 }
 
@@ -2918,8 +2919,8 @@ fn resume_resolve_probed(state: &Value, v: &Value, lang: Lang) -> Reply {
         let diag = format!("err_probe_not_seekable reason={reason} track={tid_label} host={host}");
         let msg = lang
             .text(
-                "Узел CDN ВК не поддерживает перемотку Range/ETag. Переключите «Режим перемотки» на «Последовательный».",
-                "VK CDN node does not support Range/ETag seeking. Switch playback mode to Sequential.",
+                "Узел CDN ВК не поддерживает перемотку Range/ETag. Переключите «Режим перемотки» на «Буферизованный» или «Авто».",
+                "VK CDN node does not support Range/ETag seeking. Switch playback mode to Buffered or Auto.",
             )
             .to_owned();
         return save_diag_and_err(diag, msg, lang);

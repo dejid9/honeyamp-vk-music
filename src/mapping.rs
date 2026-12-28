@@ -90,6 +90,7 @@ pub struct Caps {
     pub download_metadata: bool,
     pub known_liked: bool,
     pub track_columns: bool,
+    pub buffered_audio: bool,
 }
 
 impl Caps {
@@ -112,6 +113,7 @@ impl Caps {
             download_metadata: params["download_metadata"] == true,
             known_liked: params["known_liked"] == true,
             track_columns: params["track_columns"] == true,
+            buffered_audio: params["buffered_audio"] == true,
         }
     }
 }
@@ -614,7 +616,11 @@ pub fn stream_metadata(
         "extension": "mp3"
     });
     if sequential {
-        meta["sequential"] = json!(true);
+        if caps.buffered_audio {
+            meta["buffered"] = json!(true);
+        } else {
+            meta["sequential"] = json!(true);
+        }
     }
     if caps.stream_details {
         if let Some(url) = extract_artwork(track, allow) {

@@ -9,9 +9,9 @@ use honeyamp_plugins::Manifest;
 #[test]
 fn manifest_validates_against_honeyamp_050() {
     let raw = include_bytes!("../plugin.json");
-    let manifest = Manifest::parse(raw).expect("plugin.json must validate against honeyamp 5b058b84");
+    let manifest = Manifest::parse(raw).expect("plugin.json must validate against honeyamp 525149e2");
     assert_eq!(manifest.id, "dejid9.vk-music");
-    assert_eq!(manifest.version.to_string(), "0.4.7");
+    assert_eq!(manifest.version.to_string(), "0.4.8");
     assert_eq!(manifest.runtime, honeyamp_plugins::manifest::Runtime::Wasm);
     assert!(manifest.account.is_none());
     assert_eq!(manifest.provides["honeyamp.playback"].to_string(), "1.2.0");
@@ -1039,4 +1039,102 @@ fn probe_not_seekable_records_reason_from_honeyamp_5b058b84() {
         "expected reason in diag: {}",
         res["$call"]["params"]["value"]
     );
+}
+
+#[test]
+fn buffered_audio_emits_buffered_when_supported_and_sequential_otherwise() {
+    let psv4_track = json!({
+        "owner_id": -173135991,
+        "id": 456240537,
+        "title": "THE THINGS THAT BIND US",
+        "artist": "Vylet",
+        "duration": 185,
+        "url": "https://psv4.vkuseraudio.ru/s/v1/amp2/sample.mp3",
+        "audio_streams": [{"type": "aac", "url": "https://vd479.okcdn.ru/"}]
+    });
+    let cs_track = json!({
+        "owner_id": -173135991,
+        "id": 456240539,
+        "title": "BONNIE",
+        "artist": "Vylet",
+        "duration": 262,
+        "url": "https://cs9-4v4.vkuseraudio.ru/s/v1/acmp/sample.mp3"
+    });
+    let allow = HostAllowlist::global();
+
+    // New host with buffered_audio: true -> buffered: true (no sequential) for single-GET tracks.
+    let new_caps = Caps::from_params(&json!({"locale": "ru", "queue_metadata": true, "stream_details": true, "buffered_audio": true}));
+    let psv4_item = track_item_mode(&psv4_track, new_caps, allow, None, None, None, PlaybackMode::Auto).unwrap();
+    assert_eq!(psv4_item["queue_metadata"]["buffered"], true);
+    assert!(psv4_item["queue_metadata"].get("sequential").is_none());
+
+    let cs_item = track_item_mode(&cs_track, new_caps, allow, None, None, None, PlaybackMode::Auto).unwrap();
+    assert!(cs_item["queue_metadata"].get("buffered").is_none());
+    assert!(cs_item["queue_metadata"].get("sequential").is_none());
+
+    let buf_item = track_item_mode(&cs_track, new_caps, allow, None, None, None, PlaybackMode::Sequential).unwrap();
+    assert_eq!(buf_item["queue_metadata"]["buffered"], true);
+    assert!(buf_item["queue_metadata"].get("sequential").is_none());
+
+    // Resolve carries buffered_audio through caps_json and matches queue_metadata.
+    let resolve_start = start_resolve(
+        &json!({"id": psv4_item["id"], "stream_details": true, "buffered_audio": true}),
+        PlaybackMode::Auto,
+        json!(["remixsid"]),
+    )
+    .unwrap();
+    let resolve_req = handle(Request {
+        method: "resume".into(),
+        params: json!({"state": resolve_start["$call"]["state"], "result": null}),
+    })
+    .unwrap();
+    assert_eq!(resolve_req["$call"]["state"]["caps"]["buffered_audio"], true);
+    let resolve_out = handle(Request {
+        method: "resume".into(),
+        params: json!({
+            "state": resolve_req["$call"]["state"],
+            "result": {"status": 200, "text": json!({"response": [psv4_track]}).to_string()}
+        }),
+    })
+    .unwrap();
+    assert_eq!(resolve_out["stream"]["buffered"], true);
+    assert!(resolve_out["stream"].get("sequential").is_none());
+    honeyamp_plugins::source::Request::Resolve { id: psv4_item["id"].as_str().unwrap().into() }
+        .reply(resolve_out)
+        .expect("buffered resolve reply must pass honeyamp schema validation");
+
+    // Radio emits buffered: true for psv4 and neither flag for cs* in Auto mode.
+    let (radio_items, _) = collect_radio_items_mode(&[psv4_track.clone(), cs_track.clone()], new_caps, allow, PlaybackMode::Auto, 10, true);
+    assert_eq!(radio_items.len(), 2);
+    assert_eq!(radio_items[0]["stream"]["buffered"], true);
+    assert!(radio_items[0]["stream"].get("sequential").is_none());
+    assert!(radio_items[1]["stream"].get("buffered").is_none());
+    assert!(radio_items[1]["stream"].get("sequential").is_none());
+
+    // Older host omitting buffered_audio -> falls back cleanly to sequential: true (no buffered).
+    let old_caps = Caps::from_params(&json!({"locale": "ru", "queue_metadata": true, "stream_details": true}));
+    let old_item = track_item_mode(&psv4_track, old_caps, allow, None, None, None, PlaybackMode::Auto).unwrap();
+    assert_eq!(old_item["queue_metadata"]["sequential"], true);
+    assert!(old_item["queue_metadata"].get("buffered").is_none());
+    let old_resolve = start_resolve(
+        &json!({"id": old_item["id"], "stream_details": true}),
+        PlaybackMode::Auto,
+        json!(["remixsid"]),
+    )
+    .unwrap();
+    let old_req = handle(Request {
+        method: "resume".into(),
+        params: json!({"state": old_resolve["$call"]["state"], "result": null}),
+    })
+    .unwrap();
+    let old_out = handle(Request {
+        method: "resume".into(),
+        params: json!({
+            "state": old_req["$call"]["state"],
+            "result": {"status": 200, "text": json!({"response": [psv4_track]}).to_string()}
+        }),
+    })
+    .unwrap();
+    assert_eq!(old_out["stream"]["sequential"], true);
+    assert!(old_out["stream"].get("buffered").is_none());
 }
