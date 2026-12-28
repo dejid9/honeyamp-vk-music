@@ -1,8 +1,13 @@
 mod catalog;
+mod covers;
 mod locale;
 mod mapping;
 mod vk;
 
+use covers::{
+    COVER_CACHE_KEY, CoverLookupMode, cover_cache_lookup, cover_cache_upsert, deezer_search_call,
+    itunes_search_call, pick_deezer_cover, pick_itunes_cover, pick_vk_album_cover, search_query,
+};
 use catalog::{
     MAX_PAGE_ITEMS, MAX_PAGE_SECTIONS, ParsedSection, assemble_page, build_artist_mix_tiles, build_explore_fallback,
     build_genre_tiles, build_mood_tiles, find_explore_section_id, parse_block_items_page, parse_catalog_sections,
@@ -698,6 +703,12 @@ fn resume(v: &Value) -> Reply {
         "search_kind_exec_done" => resume_search_kind_exec(state, v, lang),
         "search_kind_done" => resume_search_kind(state, v, lang),
         "metadata_done" => resume_metadata(state, v, lang),
+        "resolve_cover_cache" => resume_resolve_cover_cache(state, v, lang),
+        "resolve_cover_vk" => resume_resolve_cover_vk(state, v, lang),
+        "resolve_cover_itunes" => resume_resolve_cover_itunes(state, v, lang),
+        "resolve_cover_deezer" => resume_resolve_cover_deezer(state, v, lang),
+        "resolve_cover_save_read" => resume_resolve_cover_save_read(state, v, lang),
+        "resolve_cover_save_done" => finish_resolve_with_cover(state, lang),
         "resolve_done" => resume_resolve(state, v, lang),
         "resolve_probed" => resume_resolve_probed(state, v, lang),
         "radio_done" => resume_radio(state, v, lang),
@@ -721,12 +732,14 @@ fn after_settings(source_op: &Value, params: &Value, settings: &Value) -> Reply 
     }
     let mode = PlaybackMode::from_setting(&settings["playback-mode"]);
     let grid = TrackLayout::from_setting(&settings["playlist-layout"]);
+    let cover_lookup = CoverLookupMode::from_setting(&settings["cover-lookup"]);
     let next = json!({
         "op": "after_status",
         "source_op": op,
         "params": params,
         "sequential": mode.to_state_value(),
         "grid_tracks": grid.to_state_value(),
+        "cover_lookup": cover_lookup.as_str(),
         "lang": lang_code(caps.lang)
     });
     Ok(secrets_status_call(next))
@@ -771,7 +784,12 @@ fn after_auth_ready(state: &Value, lang: Lang) -> Reply {
             start_like(&state["selection"], op == "action_like", cookie_keys, lang)
         }
         "metadata" => start_metadata(&state["params"], playback_mode(state), cookie_keys),
-        "resolve" => start_resolve(&state["params"], playback_mode(state), cookie_keys),
+        "resolve" => start_resolve_with_cover(
+            &state["params"],
+            playback_mode(state),
+            cookie_keys,
+            CoverLookupMode::from_state(&state["cover_lookup"]),
+        ),
         "radio" => start_radio(&state["params"], playback_mode(state), cookie_keys),
         "browse" | "detail" | "search" => {
             if let Some(uid) = state["uid"].as_i64().filter(|n| *n > 0) {
@@ -3001,19 +3019,53 @@ fn validate_stream_reply(meta: &Value, url: &str) -> Option<&'static str> {
     None
 }
 
+#[cfg(test)]
 fn start_resolve(params: &Value, mode: PlaybackMode, cookie_keys: Value) -> Reply {
+    start_resolve_with_cover(params, mode, cookie_keys, CoverLookupMode::Off)
+}
+
+fn start_resolve_with_cover(
+    params: &Value,
+    mode: PlaybackMode,
+    cookie_keys: Value,
+    cover_mode: CoverLookupMode,
+) -> Reply {
     let caps = Caps::from_params(params);
     let id_str = params["id"].as_str().ok_or("Missing track ID.")?;
     let (tid, forced_seq) = VkTrackId::parse_item_id_with_mode(id_str).ok_or("Invalid VK track ID.")?;
     let tid_label = format!("{}:{}", tid.owner_id, tid.id);
-    let spec = api_spec("audio.getById", vec![("audios".into(), tid.to_vk_param())]);
+    let vk_param = tid.to_vk_param();
+    let spec = api_spec("audio.getById", vec![("audios".into(), vk_param.clone())]);
     let st = json!({
         "caps": caps_json(caps),
         "sequential": mode.to_state_value(),
         "forced_seq": forced_seq,
         "tid_label": tid_label,
+        "vk_param": vk_param,
+        "cover_lookup": cover_mode.as_str(),
         "cookie_keys": cookie_keys
     });
+    if cover_mode != CoverLookupMode::Off {
+        return Ok(json!({
+            "$call": {
+                "method": "storage.get",
+                "on_error": true,
+                "params": {"area": "cache", "key": COVER_CACHE_KEY},
+                "state": {"op": "resolve_cover_cache", "replay_spec": spec, "next": st, "lang": lang_code(caps.lang)}
+            }
+        }));
+    }
+    emit_resolve_diag_then_fetch(spec, st, tid_label, forced_seq, mode, caps.lang)
+}
+
+fn emit_resolve_diag_then_fetch(
+    spec: Value,
+    st: Value,
+    tid_label: String,
+    forced_seq: Option<bool>,
+    mode: PlaybackMode,
+    lang: Lang,
+) -> Reply {
     // Record only non-secret attempt info (no URL, token, cookie, or access_key).
     let diag = format!("try={tid_label} seq={forced_seq:?} mode={mode:?}");
     Ok(json!({
@@ -3021,9 +3073,146 @@ fn start_resolve(params: &Value, mode: PlaybackMode, cookie_keys: Value) -> Repl
             "method": "storage.set",
             "on_error": true,
             "params": {"area": "cache", "key": RESOLVE_DIAG_KEY, "value": diag},
-            "state": {"op": "after_resolve_diag", "replay_spec": spec, "next": st, "lang": lang_code(caps.lang)}
+            "state": {"op": "after_resolve_diag", "replay_spec": spec, "next": st, "lang": lang_code(lang)}
         }
     }))
+}
+
+fn resume_resolve_cover_cache(state: &Value, v: &Value, lang: Lang) -> Reply {
+    let mut next = state["next"].clone();
+    let spec = state["replay_spec"].clone();
+    let tid_label = next["tid_label"].as_str().unwrap_or("?").to_owned();
+    let forced_seq = next["forced_seq"].as_bool();
+    let mode = playback_mode(&next);
+    if v["error"].is_null()
+        && let Some(hit) = cover_cache_lookup(&v["result"]["value"], &tid_label)
+    {
+        if let Some(url) = hit {
+            next["cached_cover"] = json!(url);
+        }
+        next["cover_lookup"] = json!("off");
+        next["cover_searched"] = json!(true);
+    }
+    emit_resolve_diag_then_fetch(spec, next, tid_label, forced_seq, mode, lang)
+}
+
+fn is_timeout_or_denied(v: &Value) -> bool {
+    v.get("error").is_some_and(|e| {
+        e["message"].as_str() == Some("network access denied")
+            || e["code"].as_str() == Some("network_disabled")
+    })
+}
+
+fn finish_resolve_with_cover(state: &Value, lang: Lang) -> Reply {
+    let mut next = state["next_resolve"].clone();
+    next["cover_searched"] = json!(true);
+    if let Some(url) = state["found_cover"].as_str().filter(|s| !s.is_empty()) {
+        next["cached_cover"] = json!(url);
+    }
+    let vk_param = next["vk_param"].as_str().unwrap_or_default().to_owned();
+    let spec = api_spec("audio.getById", vec![("audios".into(), vk_param)]);
+    call_vk_with_retry(spec, "resolve_done", next, lang)
+}
+
+fn save_cover_and_finish(state: &Value, found: Option<String>, lang: Lang) -> Reply {
+    let mut next = state.clone();
+    next["found_cover"] = found.as_ref().map(|u| json!(u)).unwrap_or(Value::Null);
+    Ok(json!({
+        "$call": {
+            "method": "storage.get",
+            "on_error": true,
+            "params": {"area": "cache", "key": COVER_CACHE_KEY},
+            "state": {
+                "op": "resolve_cover_save_read",
+                "cover_key": state["cover_key"],
+                "found_cover": next["found_cover"],
+                "next_resolve": state["next_resolve"],
+                "lang": lang_code(lang)
+            }
+        }
+    }))
+}
+
+fn resume_resolve_cover_save_read(state: &Value, v: &Value, lang: Lang) -> Reply {
+    let key = state["cover_key"].as_str().unwrap_or_default();
+    let found = state["found_cover"].as_str();
+    let existing = if v["error"].is_null() { &v["result"]["value"] } else { &Value::Null };
+    let updated = cover_cache_upsert(existing, key, found);
+    Ok(json!({
+        "$call": {
+            "method": "storage.set",
+            "on_error": true,
+            "params": {"area": "cache", "key": COVER_CACHE_KEY, "value": updated},
+            "state": {
+                "op": "resolve_cover_save_done",
+                "found_cover": state["found_cover"],
+                "next_resolve": state["next_resolve"],
+                "lang": lang_code(lang)
+            }
+        }
+    }))
+}
+
+fn resume_resolve_cover_vk(state: &Value, v: &Value, lang: Lang) -> Reply {
+    if is_timeout_or_denied(v) {
+        return finish_resolve_with_cover(state, lang);
+    }
+    let artist = state["artist"].as_str().unwrap_or_default();
+    let title = state["title"].as_str().unwrap_or_default();
+    if let Ok(resp) = unwrap_http_reply(v)
+        && let Some(url) = pick_vk_album_cover(&resp, artist, title, HostAllowlist::global())
+    {
+        return save_cover_and_finish(state, Some(url), lang);
+    }
+    if CoverLookupMode::from_state(&state["cover_mode"]) == CoverLookupMode::VkAndWeb
+        && let Some(q) = state["query"].as_str()
+    {
+        let mut next = state.clone();
+        next["op"] = json!("resolve_cover_itunes");
+        next["lang"] = json!(lang_code(lang));
+        return Ok(itunes_search_call(q, next));
+    }
+    save_cover_and_finish(state, None, lang)
+}
+
+fn resume_resolve_cover_itunes(state: &Value, v: &Value, lang: Lang) -> Reply {
+    if is_timeout_or_denied(v) {
+        return finish_resolve_with_cover(state, lang);
+    }
+    let artist = state["artist"].as_str().unwrap_or_default();
+    let title = state["title"].as_str().unwrap_or_default();
+    if v["error"].is_null()
+        && v["result"]["status"].as_u64() == Some(200)
+        && let Some(text) = v["result"]["text"].as_str()
+        && let Ok(parsed) = serde_json::from_str::<Value>(text)
+        && let Some(url) = pick_itunes_cover(&parsed, artist, title, HostAllowlist::global())
+    {
+        return save_cover_and_finish(state, Some(url), lang);
+    }
+    if let Some(q) = state["query"].as_str() {
+        let mut next = state.clone();
+        next["op"] = json!("resolve_cover_deezer");
+        next["lang"] = json!(lang_code(lang));
+        return Ok(deezer_search_call(q, next));
+    }
+    save_cover_and_finish(state, None, lang)
+}
+
+fn resume_resolve_cover_deezer(state: &Value, v: &Value, lang: Lang) -> Reply {
+    if is_timeout_or_denied(v) {
+        return finish_resolve_with_cover(state, lang);
+    }
+    let artist = state["artist"].as_str().unwrap_or_default();
+    let title = state["title"].as_str().unwrap_or_default();
+    let found = if v["error"].is_null() && v["result"]["status"].as_u64() == Some(200) {
+        v["result"]["text"]
+            .as_str()
+            .and_then(|t| serde_json::from_str::<Value>(t).ok())
+            .and_then(|parsed| pick_deezer_cover(&parsed, artist, title, HostAllowlist::global()))
+    } else {
+        None
+    };
+    save_cover_and_finish(state, found, lang)
 }
 
 fn save_diag_and_unavailable(diag: String) -> Reply {
@@ -3083,10 +3272,45 @@ fn resume_resolve(state: &Value, v: &Value, lang: Lang) -> Reply {
     let Some(mut meta) = stream_metadata(raw, caps, allow, None, sequential) else {
         return save_diag_and_unavailable(format!("unavailable=no_meta track={tid_label} seq={sequential}"));
     };
-    // Omit `artwork` from `resolve` so honeyamp (`playback.rs:184`) preserves the cover
+    // Omit raw VK `artwork` from `resolve` so honeyamp (`playback.rs:216`) keeps the cover
     // already displayed in the playlist/library row instead of overwriting it with VK's placeholder.
+    // Only attach a looked-up cover when the track itself has no real VK artwork.
     if let Some(m) = meta.as_object_mut() {
         m.remove("artwork");
+    }
+    let has_vk_art = mapping::extract_artwork(raw, allow).is_some();
+    if !has_vk_art {
+        if let Some(cached) = state["cached_cover"].as_str().and_then(|u| mapping::allowed_artwork_url(u, allow)) {
+            meta["artwork"] = json!(cached);
+        } else {
+            let cover_mode = CoverLookupMode::from_state(&state["cover_lookup"]);
+            if cover_mode != CoverLookupMode::Off
+                && state["cover_searched"] != true
+                && state["vk_param"].as_str().is_some_and(|s| !s.is_empty())
+            {
+                let artist = mapping::artist_names(raw);
+                let title = mapping::track_title(raw);
+                if let Some(q) = search_query(&artist, &title) {
+                    let mut next_resolve = state.clone();
+                    if let Some(obj) = next_resolve.as_object_mut() {
+                        obj.remove("replay");
+                    }
+                    let lookup_state = json!({
+                        "cover_key": tid_label,
+                        "cover_mode": cover_mode.as_str(),
+                        "artist": artist,
+                        "title": title,
+                        "query": q,
+                        "next_resolve": next_resolve,
+                        "cookie_keys": state["cookie_keys"]
+                    });
+                    // Signed audio URL is intentionally NOT placed in state; after lookup finishes,
+                    // `audio.getById` runs again to retrieve a fresh URL.
+                    let spec = api_spec("audio.searchAlbums", vec![("q".into(), q), ("count".into(), "5".into())]);
+                    return call_vk_with_retry(spec, "resolve_cover_vk", lookup_state, lang);
+                }
+            }
+        }
     }
     meta["extension"] = json!(ext);
     if let Some(bad_field) = validate_stream_reply(&meta, &url) {

@@ -11,7 +11,7 @@ fn manifest_validates_against_honeyamp_050() {
     let raw = include_bytes!("../plugin.json");
     let manifest = Manifest::parse(raw).expect("plugin.json must validate against honeyamp 525149e2");
     assert_eq!(manifest.id, "dejid9.vk-music");
-    assert_eq!(manifest.version.to_string(), "0.4.10");
+    assert_eq!(manifest.version.to_string(), "0.5.0");
     assert_eq!(manifest.runtime, honeyamp_plugins::manifest::Runtime::Wasm);
     assert!(manifest.account.is_none());
     assert_eq!(manifest.provides["honeyamp.playback"].to_string(), "1.2.0");
@@ -1039,6 +1039,94 @@ fn search_exec_merges_search_own_for_accurate_hearts_and_falls_back() {
     let areq = start_detail("artist:777", 334765553, 0, caps, PlaybackMode::Auto, TrackLayout::Rows, Value::Null, json!(["remixsid"])).unwrap();
     assert_eq!(areq["$call"]["state"]["op"], "artist_exec_done");
     assert!(areq["$call"]["params"]["path"].as_str().unwrap().contains("/method/execute?"));
+}
+
+#[test]
+fn lazy_cover_lookup_checks_vk_then_itunes_then_deezer_without_leaking_secrets_or_urls() {
+    use crate::covers::{
+        COVER_CACHE_MAX, cover_cache_lookup, cover_cache_upsert, cover_matches, pick_deezer_cover,
+        pick_itunes_cover, pick_vk_album_cover,
+    };
+    let allow = HostAllowlist::global();
+    assert!(cover_matches("Vylet", "BONNIE", "Vylet Pony", "BONNIE (Remaster)"));
+    assert!(!cover_matches("Vylet", "BONNIE", "Other Band", "Completely Different"));
+
+    // Cache enforces max cap and preserves negative hits.
+    let mut cache = Value::Null;
+    for i in 0..(COVER_CACHE_MAX + 5) {
+        cache = cover_cache_upsert(&cache, &format!("1:{i}"), (i % 2 == 0).then_some("https://is1-ssl.mzstatic.com/a.jpg"));
+    }
+    assert_eq!(cache.as_array().unwrap().len(), COVER_CACHE_MAX);
+    assert!(cover_cache_lookup(&cache, "1:0").is_none());
+    assert_eq!(cover_cache_lookup(&cache, &format!("1:{}", COVER_CACHE_MAX + 4)), Some(Some("https://is1-ssl.mzstatic.com/a.jpg".into())));
+
+    // Parsers validate host allowlist and upgrade iTunes size to 600x600.
+    let vk_alb = json!({"items": [{"title": "BONNIE", "main_artists": [{"name": "Vylet"}], "photo": {"photo_300": "https://sun9-51.vkuserphoto.ru/alb.jpg"}}]});
+    assert_eq!(pick_vk_album_cover(&vk_alb, "Vylet", "BONNIE", allow).as_deref(), Some("https://sun9-51.vkuserphoto.ru/alb.jpg"));
+    let itunes = json!({"results": [{"artistName": "Vylet", "trackName": "BONNIE", "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/x/100x100bb.jpg"}]});
+    assert_eq!(pick_itunes_cover(&itunes, "Vylet", "BONNIE", allow).as_deref(), Some("https://is1-ssl.mzstatic.com/image/thumb/x/600x600bb.jpg"));
+    let deezer = json!({"data": [{"artist": {"name": "Vylet"}, "title": "BONNIE", "album": {"cover_big": "https://cdn-images.dzcdn.net/images/cover/abc/500x500-000000-80-0-0.jpg"}}]});
+    assert_eq!(pick_deezer_cover(&deezer, "Vylet", "BONNIE", allow).as_deref(), Some("https://cdn-images.dzcdn.net/images/cover/abc/500x500-000000-80-0-0.jpg"));
+
+    // Full lazy resolve flow: track without VK artwork -> VK miss -> iTunes miss -> Deezer hit -> cache -> audio.getById -> stream with artwork.
+    let signed_url = "https://psv4.vkuseraudio.ru/s/v1/amp2/secret.mp3?extra=1";
+    let bare_track = json!({"owner_id": -173135991, "id": 55, "artist": "Vylet", "title": "BONNIE", "duration": 262, "url": signed_url});
+    let start = start_resolve_with_cover(
+        &json!({"id": "track:-173135991:55", "stream_details": true, "buffered_audio": true}),
+        PlaybackMode::Auto,
+        json!(["remixsid"]),
+        CoverLookupMode::VkAndWeb,
+    )
+    .unwrap();
+    assert_eq!(start["$call"]["method"], "storage.get");
+    assert_eq!(start["$call"]["params"]["key"], COVER_CACHE_KEY);
+
+    let diag_step = resume_resolve_cover_cache(&start["$call"]["state"], &json!({"result": {"value": null}}), Lang::Ru).unwrap();
+    let fetch1 = handle(Request { method: "resume".into(), params: json!({"state": diag_step["$call"]["state"], "result": null}) }).unwrap();
+    let vk_search = resume_resolve(
+        &fetch1["$call"]["state"],
+        &json!({"result": {"status": 200, "text": json!({"response": [bare_track.clone()]}).to_string()}}),
+        Lang::Ru,
+    )
+    .unwrap();
+    assert_eq!(vk_search["$call"]["state"]["op"], "resolve_cover_vk");
+    assert!(!vk_search["$call"]["state"].to_string().contains(signed_url), "signed audio URL must stay out of state");
+
+    let itunes_req = resume_resolve_cover_vk(
+        &vk_search["$call"]["state"],
+        &json!({"result": {"status": 200, "text": json!({"response": {"items": []}}).to_string()}}),
+        Lang::Ru,
+    )
+    .unwrap();
+    assert_eq!(itunes_req["$call"]["params"]["host"], "itunes.apple.com");
+    assert!(itunes_req["$call"]["params"].get("cookies").is_none());
+
+    let deezer_req = resume_resolve_cover_itunes(
+        &itunes_req["$call"]["state"],
+        &json!({"result": {"status": 200, "text": json!({"results": []}).to_string()}}),
+        Lang::Ru,
+    )
+    .unwrap();
+    assert_eq!(deezer_req["$call"]["params"]["host"], "api.deezer.com");
+    assert!(deezer_req["$call"]["params"].get("cookies").is_none());
+
+    let save_read = resume_resolve_cover_deezer(
+        &deezer_req["$call"]["state"],
+        &json!({"result": {"status": 200, "text": deezer.to_string()}}),
+        Lang::Ru,
+    )
+    .unwrap();
+    let save_set = resume_resolve_cover_save_read(&save_read["$call"]["state"], &json!({"result": {"value": null}}), Lang::Ru).unwrap();
+    assert_eq!(save_set["$call"]["params"]["key"], COVER_CACHE_KEY);
+    let refetch = finish_resolve_with_cover(&save_set["$call"]["state"], Lang::Ru).unwrap();
+    let final_stream = resume_resolve(
+        &refetch["$call"]["state"],
+        &json!({"result": {"status": 200, "text": json!({"response": [bare_track]}).to_string()}}),
+        Lang::Ru,
+    )
+    .unwrap();
+    assert_eq!(final_stream["stream"]["artwork"], "https://cdn-images.dzcdn.net/images/cover/abc/500x500-000000-80-0-0.jpg");
+    assert_eq!(final_stream["stream"]["url"], signed_url);
 }
 
 #[test]

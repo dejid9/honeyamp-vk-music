@@ -30,6 +30,16 @@ fn is_allowed_host(host: &str) -> bool {
     if host.eq_ignore_ascii_case("login.vk.ru")
         || host.eq_ignore_ascii_case("web.api.vk.ru")
         || host.eq_ignore_ascii_case("raw.githubusercontent.com")
+        || host.eq_ignore_ascii_case("itunes.apple.com")
+        || host.eq_ignore_ascii_case("api.deezer.com")
+        || host.eq_ignore_ascii_case("is1-ssl.mzstatic.com")
+        || host.eq_ignore_ascii_case("is2-ssl.mzstatic.com")
+        || host.eq_ignore_ascii_case("is3-ssl.mzstatic.com")
+        || host.eq_ignore_ascii_case("is4-ssl.mzstatic.com")
+        || host.eq_ignore_ascii_case("is5-ssl.mzstatic.com")
+        || host.eq_ignore_ascii_case("e-cdns-images.dzcdn.net")
+        || host.eq_ignore_ascii_case("cdn-images.dzcdn.net")
+        || host.eq_ignore_ascii_case("e-cdn-images.dzcdn.net")
         || host.eq_ignore_ascii_case("psv4.vkuseraudio.ru")
         || host.eq_ignore_ascii_case("psv4.vkuseraudio.net")
         || host.eq_ignore_ascii_case("pp.vkuserphoto.ru")
@@ -385,7 +395,7 @@ fn is_placeholder_photo_object(obj: &Value) -> bool {
         && obj.get("main_color").is_some()
 }
 
-fn allowed_artwork_url(raw: &str, allow: &HostAllowlist) -> Option<String> {
+pub(crate) fn allowed_artwork_url(raw: &str, allow: &HostAllowlist) -> Option<String> {
     if !valid_https_url(raw) || is_placeholder_artwork(raw) {
         return None;
     }
