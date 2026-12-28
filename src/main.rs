@@ -679,6 +679,7 @@ fn resume(v: &Value) -> Reply {
         "catalog_block" => resume_catalog_block(state, v, lang),
         "mood_tracks_done" => resume_mood_tracks(state, v, lang),
         "mood_tracks_fallback" => resume_mood_tracks_fallback(state, v, lang),
+        "library_tracks_exec" => resume_library_tracks_exec(state, v, lang),
         "tracks_page" => resume_tracks_page(state, v, lang),
         "playlists_page" => resume_playlists_page(state, v, lang),
         "recs_page" => resume_recs_page(state, v, lang),
@@ -693,8 +694,7 @@ fn resume(v: &Value) -> Reply {
         "artist_top_albums" => resume_artist_top_albums(state, v, lang),
         "track_info" => resume_track_info(state, v, lang),
         "track_similar" => resume_track_similar(state, v, lang),
-        "coll_playlists" => resume_coll_playlists(state, v, lang),
-        "coll_tracks" => resume_coll_tracks(state, v, lang),
+        "coll_shelf_done" => resume_coll_shelf(state, v, lang),
         "mixed_exec_done" => resume_mixed_exec(state, v, lang),
         "mixed_tracks" => resume_mixed_step(state, v, lang, "track"),
         "mixed_albums" => resume_mixed_step(state, v, lang, "album"),
@@ -1098,6 +1098,13 @@ pub fn describe(params: &Value, settings: &Value) -> Value {
         ..Default::default()
     }
     .apply(params, &mut descriptor);
+    // Match Yandex Music 0.6.0-beta.26: when the host supports `collection_tracks` + `roles`,
+    // split tracks into their own disk-cached index while `collection:shelves` paginates all
+    // playlists and saved albums for instant Ctrl+Alt+Space search & cover reuse.
+    if caps.collection_tracks && caps.roles && descriptor["collection_query"].is_string() {
+        descriptor["roles"]["collection_tracks"] = json!("library-tracks");
+        descriptor["collection_query"] = json!("collection:shelves");
+    }
     descriptor
 }
 
@@ -1234,6 +1241,21 @@ fn start_browse(tab: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, 
             call_vk_with_retry(spec, "home_catalog", st, caps.lang)
         }
         "library-tracks" => {
+            if page == 0 && caps.queue_ids && mode != PlaybackMode::Auto {
+                let code = format!(
+                    "var first=API.audio.get({{\"owner_id\":{uid},\"offset\":0,\"count\":{PAGE_SIZE}}});var r=API.audio.get({{\"owner_id\":{uid},\"offset\":0,\"count\":500}});var x=r.items;var o=x@.owner_id;var i=x@.id;var a=x@.artist;var t=x@.title;var d=x@.duration;if(r.count>500&&r.count<=1000){{var r2=API.audio.get({{\"owner_id\":{uid},\"offset\":500,\"count\":500}});var y=r2.items;o=o+y@.owner_id;i=i+y@.id;a=a+y@.artist;t=t+y@.title;d=d+y@.duration;}}return {{\"first\":first,\"c\":r.count,\"o\":o,\"i\":i,\"a\":a,\"t\":t,\"d\":d}};"
+                );
+                let st = json!({
+                    "uid": uid, "page": page, "all_liked": true, "caps": caps_json(caps),
+                    "sequential": sequential, "grid_tracks": grid, "cookie_keys": cookie_keys
+                });
+                return call_vk_with_retry(
+                    api_spec("execute", vec![("code".into(), code)]),
+                    "library_tracks_exec",
+                    st,
+                    caps.lang,
+                );
+            }
             let spec = api_spec(
                 "audio.get",
                 vec![
@@ -1689,7 +1711,10 @@ fn caps_json(caps: Caps) -> Value {
         "download_metadata": caps.download_metadata,
         "known_liked": caps.known_liked,
         "track_columns": caps.track_columns,
-        "buffered_audio": caps.buffered_audio
+        "buffered_audio": caps.buffered_audio,
+        "queue_ids": caps.queue_ids,
+        "collection_tracks": caps.collection_tracks,
+        "roles": caps.roles
     })
 }
 
@@ -1819,6 +1844,84 @@ fn resume_home_similar(state: &Value, v: &Value, _lang: Lang) -> Reply {
     let sim_title = state["similar_title"].as_str().map(str::to_owned);
     let sim_link = state["similar_link"].as_str().map(str::to_owned);
     Ok(build_home_fallback_page(caps, playlists, albums, tracks, similar, sim_title, sim_link))
+}
+
+fn resume_library_tracks_exec(state: &Value, v: &Value, lang: Lang) -> Reply {
+    let resp = match unwrap_http_reply(v) {
+        Ok(r) if r.is_object() && r["first"].is_object() => r,
+        Err(VkError::AuthExpired) if state["refreshed"] != true => {
+            return maybe_refresh(VkError::AuthExpired, state, lang);
+        }
+        _ => {
+            let uid = state["uid"].as_i64().unwrap_or(0);
+            let spec = api_spec(
+                "audio.get",
+                vec![
+                    ("owner_id".into(), uid.to_string()),
+                    ("offset".into(), "0".into()),
+                    ("count".into(), PAGE_SIZE.to_string()),
+                ],
+            );
+            return call_vk_with_retry(spec, "tracks_page", state.clone(), lang);
+        }
+    };
+    let caps = Caps::from_params(&state["caps"]);
+    let allow = HostAllowlist::global();
+    let mode = playback_mode(state);
+    let first = &resp["first"];
+    let total = first["count"].as_u64().unwrap_or(0);
+    let rows = vk_rows(first);
+    let items: Vec<Value> = rows
+        .iter()
+        .filter_map(|x| track_item_mode(x, caps, allow, Some(true), None, None, mode))
+        .collect();
+    let more = !rows.is_empty() && u64::from(PAGE_SIZE) < total;
+    let mut reply = json!({"items": items, "next_cursor": more.then(|| "1".to_owned())});
+    apply_track_layout(&mut reply, grid_tracks(state), caps, true);
+    apply_detail_chrome(&mut reply, state, caps, 0);
+    if caps.liked_collection {
+        reply["liked_collection"] = json!(true);
+    }
+    if caps.action_labels {
+        reply["action_labels"] = locale::action_labels(caps.lang);
+    }
+    let mut cache_lib = MyLibrary::default();
+    let compact_ok = cache_lib.extend_from_compact_exec(&resp);
+    if compact_ok
+        && caps.queue_ids
+        && mode != PlaybackMode::Auto
+        && total > items.len() as u64
+        && total <= 1000
+        && let (Some(owners), Some(ids)) = (resp["o"].as_array(), resp["i"].as_array())
+        && owners.len() == ids.len()
+        && owners.len() == total as usize
+    {
+        let mut qids = Vec::with_capacity(owners.len());
+        let mut valid = true;
+        for idx in 0..owners.len() {
+            if let (Some(o), Some(i)) = (owners[idx].as_i64(), ids[idx].as_u64()) {
+                qids.push(json!(format!("track:{o}:{i}")));
+            } else {
+                valid = false;
+                break;
+            }
+        }
+        // Only emit `queue_ids` when the prefix matches page 0 items verbatim (live.rs:180).
+        if valid && items.iter().zip(&qids).all(|(item, qid)| item["id"] == *qid) {
+            reply["queue_ids"] = Value::Array(qids);
+        }
+    }
+    if compact_ok && (!cache_lib.keys.is_empty() || !cache_lib.fps.is_empty()) {
+        return Ok(json!({
+            "$call": {
+                "method": "storage.set",
+                "on_error": true,
+                "params": {"area": "cache", "key": MY_TRACKS_CACHE_KEY, "value": cache_lib.to_cache_value()},
+                "state": {"op": "emit_reply", "reply": reply}
+            }
+        }));
+    }
+    Ok(reply)
 }
 
 fn resume_tracks_page(state: &Value, v: &Value, lang: Lang) -> Reply {
@@ -2586,21 +2689,8 @@ fn start_search(query: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode
     if query.is_empty() || query.chars().count() > 512 || query.chars().any(char::is_control) {
         return Ok(json!({"items": [], "next_cursor": null}));
     }
-    if query == "collection:" && caps.links {
-        if page != 0 {
-            return Ok(json!({"items": [], "next_cursor": null}));
-        }
-        let spec = api_spec(
-            "audio.getPlaylists",
-            vec![
-                ("owner_id".into(), uid.to_string()),
-                ("filters".into(), "all".into()),
-                ("count".into(), "30".into()),
-                ("offset".into(), "0".into()),
-            ],
-        );
-        let st = json!({"uid": uid, "caps": caps_json(caps), "sequential": sequential, "cookie_keys": cookie_keys});
-        return call_vk_with_retry(spec, "coll_playlists", st, caps.lang);
+    if matches!(query, "collection:" | "collection:shelves") && caps.links {
+        return start_collection_shelf(page, query == "collection:shelves", uid, caps, mode, cookie_keys);
     }
     if let Some(target) = parse_link_or_id(query) {
         let id = match target {
@@ -2631,52 +2721,108 @@ fn start_search(query: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode
     start_search_kind("track", query, uid, page, caps, mode, grid, my_lib, cookie_keys, false)
 }
 
-fn resume_coll_playlists(state: &Value, v: &Value, lang: Lang) -> Reply {
-    let caps = Caps::from_params(&state["caps"]);
-    let allow = HostAllowlist::global();
-    let uid = state["uid"].as_i64().unwrap_or(0);
-    let mut albums = Vec::new();
-    let mut playlists = Vec::new();
-    match unwrap_http_reply(v) {
-        Ok(resp) => {
-            for row in vk_rows(&resp) {
-                if let Some(item) = playlist_item(row, caps, allow, None, Some(uid)) {
-                    if item["kind"] == "album" {
-                        albums.push(item);
-                    } else {
-                        playlists.push(item);
-                    }
-                }
-            }
-        }
+fn start_collection_shelf(cursor: u32, shelves: bool, uid: i64, caps: Caps, mode: PlaybackMode, cookie_keys: Value) -> Reply {
+    let shelf_count: u32 = if shelves { 2 } else { 3 };
+    let index = cursor % shelf_count;
+    let shelf_page = cursor / shelf_count;
+    let offset = shelf_page.saturating_mul(PAGE_SIZE);
+    let (method, params) = match index {
+        0 => (
+            "audio.getPlaylists",
+            vec![
+                ("owner_id".into(), uid.to_string()),
+                ("filters".into(), "owned,followed".into()),
+                ("count".into(), PAGE_SIZE.to_string()),
+                ("offset".into(), offset.to_string()),
+            ],
+        ),
+        1 => (
+            "audio.getPlaylists",
+            vec![
+                ("owner_id".into(), uid.to_string()),
+                ("filters".into(), "albums".into()),
+                ("count".into(), PAGE_SIZE.to_string()),
+                ("offset".into(), offset.to_string()),
+            ],
+        ),
+        _ => (
+            "audio.get",
+            vec![
+                ("owner_id".into(), uid.to_string()),
+                ("count".into(), PAGE_SIZE.to_string()),
+                ("offset".into(), offset.to_string()),
+            ],
+        ),
+    };
+    let st = json!({
+        "uid": uid,
+        "coll_cursor": cursor,
+        "coll_shelves": shelves,
+        "coll_index": index,
+        "coll_page": shelf_page,
+        "caps": caps_json(caps),
+        "sequential": mode.to_state_value(),
+        "cookie_keys": cookie_keys
+    });
+    call_vk_with_retry(api_spec(method, params), "coll_shelf_done", st, caps.lang)
+}
+
+fn resume_coll_shelf(state: &Value, v: &Value, lang: Lang) -> Reply {
+    let resp = match unwrap_http_reply(v) {
+        Ok(r) => r,
         Err(VkError::AuthExpired) if state["refreshed"] != true => {
             return maybe_refresh(VkError::AuthExpired, state, lang);
         }
-        Err(_) => (),
-    }
-    let spec = api_spec("audio.get", vec![("owner_id".into(), uid.to_string()), ("count".into(), "24".into()), ("offset".into(), "0".into())]);
-    let next = json!({
-        "uid": uid, "caps": state["caps"], "sequential": state["sequential"],
-        "albums": albums, "playlists": playlists, "cookie_keys": state["cookie_keys"]
-    });
-    call_vk_with_retry(spec, "coll_tracks", next, lang)
-}
-
-fn resume_coll_tracks(state: &Value, v: &Value, _lang: Lang) -> Reply {
+        Err(e) => return Err(e.message(lang)),
+    };
     let caps = Caps::from_params(&state["caps"]);
     let allow = HostAllowlist::global();
+    let uid = state["uid"].as_i64().unwrap_or(0);
     let mode = playback_mode(state);
-    let mut p = Page::default();
-    p.section(caps.lang.text("Альбомы", "Albums"), Layout::Grid, state["albums"].as_array().cloned().unwrap_or_default());
-    p.section(caps.lang.text("Плейлисты", "Playlists"), Layout::Grid, state["playlists"].as_array().cloned().unwrap_or_default());
-    if let Ok(resp) = unwrap_http_reply(v) {
-        let tracks: Vec<Value> = vk_rows(&resp)
-            .iter()
-            .filter_map(|x| track_item_mode(x, caps, allow, Some(true), None, None, mode))
-            .collect();
-        p.section(caps.lang.text("Мои треки", "My tracks"), Layout::Rows, tracks);
+    let cursor = state["coll_cursor"].as_u64().unwrap_or(0) as u32;
+    let shelves = state["coll_shelves"] == true;
+    let index = state["coll_index"].as_u64().unwrap_or(0) as u32;
+    let shelf_page = state["coll_page"].as_u64().unwrap_or(0) as u32;
+    let shelf_count: u32 = if shelves { 2 } else { 3 };
+    let rows = vk_rows(&resp);
+    let total = resp["count"].as_u64().unwrap_or(0);
+    let (title, layout, items): (&str, &str, Vec<Value>) = match index {
+        0 => (
+            caps.lang.text("Плейлисты", "Playlists"),
+            "grid",
+            rows.iter().filter_map(|x| playlist_item(x, caps, allow, Some(false), Some(uid))).collect(),
+        ),
+        1 => (
+            caps.lang.text("Альбомы", "Albums"),
+            "grid",
+            rows.iter().filter_map(|x| playlist_item(x, caps, allow, Some(true), Some(uid))).collect(),
+        ),
+        _ => (
+            caps.lang.text("Мои треки", "My tracks"),
+            "rows",
+            rows.iter().filter_map(|x| track_item_mode(x, caps, allow, Some(true), None, None, mode)).collect(),
+        ),
+    };
+    let next_offset = u64::from(shelf_page.saturating_add(1).saturating_mul(PAGE_SIZE));
+    let more = !rows.is_empty() && if total > 0 { next_offset < total } else { rows.len() as u64 == u64::from(PAGE_SIZE) };
+    let next = if more {
+        Some(cursor.saturating_add(shelf_count))
+    } else if index + 1 < shelf_count {
+        Some(index + 1)
+    } else {
+        None
+    };
+    if items.is_empty() {
+        return match next {
+            Some(n) => start_collection_shelf(n, shelves, uid, caps, mode, state["cookie_keys"].clone()),
+            None => Ok(json!({"items": [], "next_cursor": null})),
+        };
     }
-    let mut reply = p.finish(None);
+    let mut reply = json!({
+        "items": items,
+        "sections": [{"start": 0, "layout": layout, "title": title}],
+        "next_cursor": next.map(|n| n.to_string())
+    });
     if caps.action_labels {
         reply["action_labels"] = locale::action_labels(caps.lang);
     }

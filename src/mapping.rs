@@ -101,6 +101,9 @@ pub struct Caps {
     pub known_liked: bool,
     pub track_columns: bool,
     pub buffered_audio: bool,
+    pub queue_ids: bool,
+    pub collection_tracks: bool,
+    pub roles: bool,
 }
 
 impl Caps {
@@ -124,6 +127,9 @@ impl Caps {
             known_liked: params["known_liked"] == true,
             track_columns: params["track_columns"] == true,
             buffered_audio: params["buffered_audio"] == true,
+            queue_ids: params["queue_ids"] == true,
+            collection_tracks: params["collection_tracks"] == true,
+            roles: params["roles"] == true,
         }
     }
 }
@@ -829,7 +835,11 @@ pub fn playlist_item(
     let is_album = if generated {
         false
     } else {
-        force_album.unwrap_or_else(|| pl["type"].as_u64() == Some(1) || pl["type"].as_str() == Some("album"))
+        force_album.unwrap_or_else(|| {
+            pl["type"].as_u64() == Some(1)
+                || pl["type"].as_str() == Some("album")
+                || matches!(pl["album_type"].as_str(), Some("album" | "single" | "ep"))
+        })
     };
     let pid = VkPlaylistId { owner_id, id, access_key, is_album };
     let mut parts = Vec::new();

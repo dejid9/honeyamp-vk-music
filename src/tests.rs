@@ -11,7 +11,7 @@ fn manifest_validates_against_honeyamp_050() {
     let raw = include_bytes!("../plugin.json");
     let manifest = Manifest::parse(raw).expect("plugin.json must validate against honeyamp 525149e2");
     assert_eq!(manifest.id, "dejid9.vk-music");
-    assert_eq!(manifest.version.to_string(), "0.5.0");
+    assert_eq!(manifest.version.to_string(), "0.5.1");
     assert_eq!(manifest.runtime, honeyamp_plugins::manifest::Runtime::Wasm);
     assert!(manifest.account.is_none());
     assert_eq!(manifest.provides["honeyamp.playback"].to_string(), "1.2.0");
@@ -1127,6 +1127,86 @@ fn lazy_cover_lookup_checks_vk_then_itunes_then_deezer_without_leaking_secrets_o
     .unwrap();
     assert_eq!(final_stream["stream"]["artwork"], "https://cdn-images.dzcdn.net/images/cover/abc/500x500-000000-80-0-0.jpg");
     assert_eq!(final_stream["stream"]["url"], signed_url);
+}
+
+#[test]
+fn collection_shelves_and_library_queue_ids_match_yandex_and_honeyamp_cache_rules() {
+    let params = json!({
+        "locale": "ru",
+        "links": true,
+        "collection_query": true,
+        "collection_tracks": true,
+        "roles": true,
+        "queue_ids": true,
+        "liked_collection": true,
+        "buffered_audio": true
+    });
+    let desc = describe(&params, &json!({"start": "home"}));
+    assert_eq!(desc["roles"]["collection_tracks"], "library-tracks");
+    assert_eq!(desc["collection_query"], "collection:shelves");
+    honeyamp_plugins::source::Request::Describe
+        .reply(desc)
+        .expect("describe with collection_tracks must pass honeyamp schema validation");
+
+    // Older host without collection_tracks keeps collection:.
+    let old_desc = describe(&json!({"locale": "ru", "links": true, "collection_query": true, "roles": true}), &json!({"start": "home"}));
+    assert_eq!(old_desc["collection_query"], "collection:");
+    assert!(old_desc["roles"].get("collection_tracks").is_none());
+
+    // Albums tagged only by album_type become kind: "album" (Enter plays immediately in popup).
+    let alb = playlist_item(
+        &json!({"owner_id": -100, "id": 55, "title": "Single 2026", "album_type": "single", "count": 1}),
+        Caps::from_params(&params),
+        HostAllowlist::global(),
+        None,
+        Some(334765553),
+    )
+    .unwrap();
+    assert_eq!(alb["kind"], "album");
+
+    // collection:shelves alternates playlists (0, 2, ...) and albums (1, 3, ...).
+    let caps = Caps::from_params(&params);
+    let step0 = start_collection_shelf(0, true, 334765553, caps, PlaybackMode::Sequential, json!(["remixsid"])).unwrap();
+    assert_eq!(step0["$call"]["params"]["form"]["filters"], "owned,followed");
+    let full_page: Vec<Value> = (1..=40)
+        .map(|i| json!({"owner_id": 334765553, "id": i, "title": format!("PL {i}"), "count": 5}))
+        .collect();
+    let reply0 = resume_coll_shelf(
+        &step0["$call"]["state"],
+        &json!({"result": {"status": 200, "text": json!({"response": {"count": 45, "items": full_page}}).to_string()}}),
+        Lang::Ru,
+    )
+    .unwrap();
+    assert_eq!(reply0["next_cursor"], "2");
+    assert_eq!(reply0["sections"][0]["title"], "Плейлисты");
+
+    // library-tracks page 0 returns queue_ids matching page 0 prefix verbatim + saves my_tracks cache.
+    let browse0 = start_browse("library-tracks", 334765553, 0, caps, PlaybackMode::Sequential, TrackLayout::Rows, Value::Null, json!(["remixsid"])).unwrap();
+    assert_eq!(browse0["$call"]["state"]["op"], "library_tracks_exec");
+    let first_items: Vec<Value> = (1..=40)
+        .map(|i| json!({"owner_id": 334765553, "id": i, "artist": "A", "title": format!("T{i}"), "duration": 180, "is_licensed": true}))
+        .collect();
+    let exec_resp = json!({
+        "first": {"count": 45, "items": first_items},
+        "c": 45,
+        "o": vec![334765553i64; 45],
+        "i": (1..=45u64).collect::<Vec<_>>(),
+        "a": vec!["A"; 45],
+        "t": (1..=45).map(|i| format!("T{i}")).collect::<Vec<_>>(),
+        "d": vec![180u64; 45]
+    });
+    let cache_call = resume_library_tracks_exec(
+        &browse0["$call"]["state"],
+        &json!({"result": {"status": 200, "text": json!({"response": exec_resp}).to_string()}}),
+        Lang::Ru,
+    )
+    .unwrap();
+    assert_eq!(cache_call["$call"]["method"], "storage.set");
+    let page0 = &cache_call["$call"]["state"]["reply"];
+    assert_eq!(page0["liked_collection"], true);
+    assert_eq!(page0["queue_ids"].as_array().unwrap().len(), 45);
+    assert_eq!(page0["items"][0]["id"], page0["queue_ids"][0]);
+    assert_eq!(page0["items"][39]["id"], page0["queue_ids"][39]);
 }
 
 #[test]
