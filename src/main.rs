@@ -4,8 +4,9 @@ mod mapping;
 mod vk;
 
 use catalog::{
-    MAX_PAGE_ITEMS, MAX_PAGE_SECTIONS, ParsedSection, assemble_page, build_explore_fallback, build_genre_tiles,
-    build_mood_tiles, find_explore_section_id, parse_block_items_page, parse_catalog_sections, vk_mix_hero,
+    MAX_PAGE_ITEMS, MAX_PAGE_SECTIONS, ParsedSection, assemble_page, build_artist_mix_tiles, build_explore_fallback,
+    build_genre_tiles, build_mood_tiles, find_explore_section_id, parse_block_items_page, parse_catalog_sections,
+    vk_mix_hero,
 };
 use honeyamp_plugin_sdk::source::{Layout, Navigation, Page};
 use honeyamp_plugin_sdk::{Request, Value, export};
@@ -846,6 +847,7 @@ fn after_my_tracks_cache(state: &Value, v: &Value, lang: Lang) -> Reply {
         && matches!(state["params"]["tab"].as_str(), Some("home" | "explore")))
         || (state["source_op"] == "detail"
             && (detail_id.starts_with("mood:")
+                || detail_id.starts_with("artist_mix:")
                 || detail_id.starts_with("similar:")
                 || detail_id == "recs:all"));
     if skip_cold_fetch {
@@ -1230,15 +1232,8 @@ fn resume_home_catalog(state: &Value, v: &Value, lang: Lang) -> Reply {
         items: vec![vk_mix_hero(caps)],
         link: None,
     }];
-    let reserved = usize::from(!summary.has_my_playlists);
-    let max_cat = MAX_PAGE_SECTIONS.saturating_sub(reserved);
-    for sec in parsed {
-        if sections.len() >= max_cat {
-            break;
-        }
-        sections.push(sec);
-    }
-    if !summary.has_genres && sections.len() < max_cat {
+    sections.extend(parsed);
+    if !summary.has_genres {
         sections.push(ParsedSection {
             title: caps.lang.text("Жанры", "Genres").to_owned(),
             layout: "rows".to_owned(),
@@ -1246,13 +1241,24 @@ fn resume_home_catalog(state: &Value, v: &Value, lang: Lang) -> Reply {
             link: Some("list:genres".to_owned()),
         });
     }
-    if !summary.has_moods && sections.len() < max_cat {
+    if !summary.has_moods {
         sections.push(ParsedSection {
             title: caps.lang.text("Настроения и занятия", "Moods & activities").to_owned(),
             layout: "grid".to_owned(),
             items: build_mood_tiles(caps, 5, false),
             link: Some("list:moods".to_owned()),
         });
+    }
+    if !summary.has_artist_mix {
+        let artist_mixes = build_artist_mix_tiles(&resp, caps, allow, 6);
+        if !artist_mixes.is_empty() {
+            sections.push(ParsedSection {
+                title: caps.lang.text("Микс по артистам", "Artist mix").to_owned(),
+                layout: "grid".to_owned(),
+                items: artist_mixes,
+                link: None,
+            });
+        }
     }
     if !summary.has_my_playlists {
         let spec = api_spec(
@@ -1405,7 +1411,7 @@ fn resume_explore_catalog(state: &Value, v: &Value, lang: Lang) -> Reply {
         return save_cat_diag_then(diag, "after_cat_diag_explore_fallback", state.clone(), lang);
     }
     let mut sections = parsed;
-    if !summary.has_genres && sections.len() < MAX_PAGE_SECTIONS {
+    if !summary.has_genres {
         sections.push(ParsedSection {
             title: caps.lang.text("Жанры", "Genres").to_owned(),
             layout: "rows".to_owned(),
@@ -1413,7 +1419,7 @@ fn resume_explore_catalog(state: &Value, v: &Value, lang: Lang) -> Reply {
             link: Some("list:genres".to_owned()),
         });
     }
-    if !summary.has_moods && sections.len() < MAX_PAGE_SECTIONS {
+    if !summary.has_moods {
         sections.push(ParsedSection {
             title: caps.lang.text("Настроения и занятия", "Moods & activities").to_owned(),
             layout: "grid".to_owned(),
@@ -1928,6 +1934,23 @@ fn start_detail(id: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, g
         return start_search_kind(kind, term, uid, page, caps, mode, grid, my_lib, cookie_keys, true);
     }
     let grid = grid.to_state_value();
+    if let Some(artist_id) = id.strip_prefix("artist_mix:").filter(|s| valid_artist_id(s)) {
+        let spec = api_spec(
+            "audio.getAudiosByArtist",
+            vec![
+                ("artist_id".into(), artist_id.to_owned()),
+                ("offset".into(), page.saturating_mul(20).to_string()),
+                ("count".into(), "20".into()),
+            ],
+        );
+        let st = json!({
+            "uid": uid, "page": page, "all_liked": false, "caps": caps_json(caps),
+            "sequential": sequential, "grid_tracks": TrackLayout::Rows.to_state_value(),
+            "my_lib": my_lib, "cookie_keys": cookie_keys,
+            "detail_heading": caps.lang.text("Микс по артисту", "Artist mix")
+        });
+        return call_vk_with_retry(spec, "tracks_page", st, caps.lang);
+    }
     if let Some(artist_id) = id.strip_prefix("songs:").filter(|s| valid_artist_id(s)) {
         let spec = api_spec(
             "audio.getAudiosByArtist",

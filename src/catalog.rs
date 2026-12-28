@@ -4,8 +4,8 @@
 
 use crate::locale::{CURATED_GENRE_IDS, CURATED_MOODS, action_labels, genre_name};
 use crate::mapping::{
-    Caps, HostAllowlist, artist_item, artist_names, clean, extract_artwork, mix_station_item, playlist_item,
-    valid_catalog_id,
+    Caps, HostAllowlist, LinkTarget, artist_item, artist_names, clean, extract_artwork, mix_station_item,
+    parse_link_or_id, playlist_item, valid_artist_id, valid_catalog_id,
 };
 use crate::{MyLibrary, PlaybackMode, membership, track_item_mode};
 use honeyamp_plugin_sdk::source::{Layout, Page};
@@ -86,9 +86,13 @@ impl CatalogSummary {
 struct Entities<'a> {
     audios: HashMap<String, &'a Value>,
     playlists: HashMap<String, &'a Value>,
+    albums: HashMap<String, &'a Value>,
     artists: HashMap<String, &'a Value>,
     mixes: HashMap<String, &'a Value>,
+    banners: HashMap<String, &'a Value>,
+    links: HashMap<String, &'a Value>,
     owners: HashMap<i64, String>,
+    owner_objs: HashMap<i64, &'a Value>,
     recommended_playlists: &'a [Value],
 }
 
@@ -110,6 +114,14 @@ impl<'a> Entities<'a> {
                 }
             }
         }
+        let mut albums = HashMap::new();
+        if let Some(arr) = resp["albums"].as_array() {
+            for p in arr {
+                if let (Some(o), Some(i)) = (p["owner_id"].as_i64(), p["id"].as_i64()) {
+                    albums.insert(format!("{o}_{i}"), p);
+                }
+            }
+        }
         let mut artists = HashMap::new();
         if let Some(arr) = resp["artists"].as_array() {
             for a in arr {
@@ -125,6 +137,7 @@ impl<'a> Entities<'a> {
                     let id_opt = m["id"]
                         .as_str()
                         .or_else(|| m["mix_id"].as_str())
+                        .or_else(|| m["stream_mix_id"].as_str())
                         .map(str::to_owned)
                         .or_else(|| m["id"].as_i64().map(|n| n.to_string()));
                     if let Some(id) = id_opt {
@@ -133,7 +146,25 @@ impl<'a> Entities<'a> {
                 }
             }
         }
+        let mut banners = HashMap::new();
+        if let Some(arr) = resp["catalog_banners"].as_array() {
+            for b in arr {
+                let id_opt = b["id"].as_str().map(str::to_owned).or_else(|| b["id"].as_i64().map(|n| n.to_string()));
+                if let Some(id) = id_opt {
+                    banners.insert(id, b);
+                }
+            }
+        }
+        let mut links = HashMap::new();
+        if let Some(arr) = resp["links"].as_array() {
+            for l in arr {
+                if let Some(id) = l["id"].as_str() {
+                    links.insert(id.to_owned(), l);
+                }
+            }
+        }
         let mut owners = HashMap::new();
+        let mut owner_objs = HashMap::new();
         if let Some(arr) = resp["profiles"].as_array() {
             for p in arr {
                 if let Some(id) = p["id"].as_i64() {
@@ -145,6 +176,7 @@ impl<'a> Entities<'a> {
                     let cleaned = clean(&name);
                     if !cleaned.is_empty() {
                         owners.insert(id, cleaned);
+                        owner_objs.insert(id, p);
                     }
                 }
             }
@@ -154,13 +186,15 @@ impl<'a> Entities<'a> {
                 if let Some(id) = g["id"].as_i64() {
                     let cleaned = clean(g["name"].as_str().unwrap_or_default());
                     if !cleaned.is_empty() {
-                        owners.insert(-id.abs(), cleaned);
+                        let gid = -id.abs();
+                        owners.insert(gid, cleaned);
+                        owner_objs.insert(gid, g);
                     }
                 }
             }
         }
         let recommended_playlists = resp["recommended_playlists"].as_array().map(Vec::as_slice).unwrap_or_default();
-        Self { audios, playlists, artists, mixes, owners, recommended_playlists }
+        Self { audios, playlists, albums, artists, mixes, banners, links, owners, owner_objs, recommended_playlists }
     }
 }
 
@@ -465,64 +499,350 @@ fn parse_friend_block(
     }
 }
 
-fn parse_mix_block(block: &Value, entities: &Entities<'_>, allow: &HostAllowlist, limit: usize) -> Vec<Value> {
+fn artist_mix_tile(artist_id: &str, name: &str, artwork: Option<String>, caps: Caps) -> Option<Value> {
+    if !valid_artist_id(artist_id) {
+        return None;
+    }
+    let title = clamp_title(name);
+    if title.is_empty() {
+        return None;
+    }
+    let mut item = json!({
+        "id": format!("artist_mix:{artist_id}"),
+        "kind": "playlist",
+        "title": title,
+        "subtitle": caps.lang.text("Микс по артисту", "Artist mix"),
+        "open": true
+    });
+    if let Some(url) = artwork {
+        item["artwork"] = json!(url);
+    }
+    if caps.item_actions {
+        item["actions"] = json!([]);
+    }
+    Some(item)
+}
+
+fn mix_value_to_item(m: &Value, allow: &HostAllowlist, caps: Caps, is_artist_mix: bool) -> Option<Value> {
+    let title = m["title"].as_str().or_else(|| m["name"].as_str()).or_else(|| m["text"].as_str())?;
+    let id_opt = m["id"]
+        .as_str()
+        .or_else(|| m["mix_id"].as_str())
+        .or_else(|| m["stream_mix_id"].as_str())
+        .map(str::to_owned)
+        .or_else(|| m["id"].as_i64().map(|n| n.to_string()));
+    if let Some(id) = id_opt
+        && let Some(item) = mix_station_item(&id, title, m["subtitle"].as_str(), extract_artwork(m, allow), allow)
+    {
+        return Some(item);
+    }
+    if is_artist_mix
+        && let Some(aid) = m["artist_id"].as_str().or_else(|| m["id"].as_str())
+    {
+        return artist_mix_tile(aid, title, extract_artwork(m, allow), caps);
+    }
+    None
+}
+
+fn parse_mix_block(
+    block: &Value,
+    entities: &Entities<'_>,
+    allow: &HostAllowlist,
+    caps: Caps,
+    is_artist_mix: bool,
+    limit: usize,
+) -> Vec<Value> {
     let mut out = Vec::new();
-    let inline = block["audio_stream_mixes"]
+    for key in ["audio_stream_mixes", "stream_mixes", "mixes", "audio_stream_mix_items", "items", "buttons"] {
+        if let Some(arr) = block[key].as_array() {
+            for m in arr {
+                if out.len() >= limit {
+                    return out;
+                }
+                if let Some(item) = mix_value_to_item(m, allow, caps, is_artist_mix) {
+                    out.push(item);
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+    }
+    for key in [
+        "mix_ids",
+        "audio_stream_mixes_ids",
+        "audio_stream_mix_ids",
+        "stream_mixes_ids",
+        "stream_mix_ids",
+        "ids",
+    ] {
+        if let Some(arr) = block[key].as_array() {
+            for entry in arr {
+                if out.len() >= limit {
+                    return out;
+                }
+                let id_opt = entry.as_str().map(str::to_owned).or_else(|| entry.as_i64().map(|n| n.to_string()));
+                if let Some(id) = id_opt {
+                    if let Some(m) = entities.mixes.get(&id)
+                        && let Some(item) = mix_value_to_item(m, allow, caps, is_artist_mix)
+                    {
+                        out.push(item);
+                    } else if is_artist_mix
+                        && let Some(raw) = entities.artists.get(&id)
+                        && let Some(name) = raw["name"].as_str()
+                        && let Some(item) = artist_mix_tile(&id, name, extract_artwork(raw, allow), caps)
+                    {
+                        out.push(item);
+                    }
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+    }
+    out
+}
+
+fn parse_album_block(
+    block: &Value,
+    entities: &Entities<'_>,
+    caps: Caps,
+    allow: &HostAllowlist,
+    uid: i64,
+    limit: usize,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    let ids = block["albums_ids"]
         .as_array()
-        .or_else(|| block["stream_mixes"].as_array())
-        .or_else(|| block["mixes"].as_array());
-    if let Some(arr) = inline {
-        for m in arr {
+        .or_else(|| block["album_ids"].as_array())
+        .or_else(|| block["playlists_ids"].as_array());
+    if let Some(arr) = ids {
+        for entry in arr {
             if out.len() >= limit {
                 break;
             }
-            let id_opt = m["id"]
-                .as_str()
-                .or_else(|| m["mix_id"].as_str())
-                .map(str::to_owned)
-                .or_else(|| m["id"].as_i64().map(|n| n.to_string()));
-            if let Some(id) = id_opt
-                && let Some(title) = m["title"].as_str().or_else(|| m["name"].as_str())
-                && let Some(item) = mix_station_item(
-                    &id,
-                    title,
-                    m["subtitle"].as_str(),
-                    extract_artwork(m, allow),
-                    allow,
-                )
+            if let Some(key) = resolve_playlist_id_key(entry)
+                && let Some(raw) = entities.albums.get(&key).or_else(|| entities.playlists.get(&key))
+                && let Some(item) = playlist_item(raw, caps, allow, Some(true), Some(uid))
             {
                 out.push(item);
             }
         }
         return out;
     }
-    let ids = block["mix_ids"]
-        .as_array()
-        .or_else(|| block["audio_stream_mixes_ids"].as_array())
-        .or_else(|| block["audio_stream_mix_ids"].as_array())
-        .or_else(|| block["stream_mixes_ids"].as_array())
-        .or_else(|| block["stream_mix_ids"].as_array());
-    if let Some(arr) = ids {
-        for entry in arr {
+    if let Some(arr) = block["albums"].as_array().or_else(|| block["playlists"].as_array()) {
+        for raw in arr {
             if out.len() >= limit {
                 break;
             }
-            let id_opt = entry
-                .as_str()
-                .map(str::to_owned)
-                .or_else(|| entry.as_i64().map(|n| n.to_string()));
-            if let Some(id) = id_opt
-                && let Some(m) = entities.mixes.get(&id)
-                && let Some(title) = m["title"].as_str().or_else(|| m["name"].as_str())
-                && let Some(item) = mix_station_item(
-                    &id,
-                    title,
-                    m["subtitle"].as_str(),
-                    extract_artwork(m, allow),
-                    allow,
-                )
-            {
+            if let Some(item) = playlist_item(raw, caps, allow, Some(true), Some(uid)) {
                 out.push(item);
+            }
+        }
+    }
+    out
+}
+
+fn parse_owner_block(
+    block: &Value,
+    entities: &Entities<'_>,
+    caps: Caps,
+    allow: &HostAllowlist,
+    limit: usize,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut push_owner = |owner_id: i64, extra_sub: Option<&str>| {
+        if owner_id == 0 || out.len() >= limit {
+            return;
+        }
+        let Some(name) = entities.owners.get(&owner_id) else {
+            return;
+        };
+        let sub = extra_sub
+            .map(clean)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| caps.lang.text("Музыка пользователя", "User library").to_owned());
+        let mut item = json!({
+            "id": format!("owner:{owner_id}"),
+            "kind": "collection",
+            "title": clamp_title(name),
+            "subtitle": sub,
+            "open": true,
+            "play": false
+        });
+        if let Some(obj) = entities.owner_objs.get(&owner_id)
+            && let Some(art) = extract_artwork(obj, allow)
+        {
+            item["artwork"] = json!(art);
+        }
+        out.push(item);
+    };
+    if let Some(arr) = block["music_owners_ids"].as_array().or_else(|| block["owner_ids"].as_array()).or_else(|| block["ids"].as_array()) {
+        for entry in arr {
+            let oid = entry.as_i64().or_else(|| entry.as_str().and_then(|s| s.parse::<i64>().ok()));
+            if let Some(id) = oid {
+                push_owner(id, None);
+            }
+        }
+        return out;
+    }
+    if let Some(arr) = block["music_owners"].as_array().or_else(|| block["owners"].as_array()) {
+        for entry in arr {
+            let oid = entry["owner_id"].as_i64().or_else(|| entry["id"].as_i64());
+            let sub = entry["subtitle"].as_str().or_else(|| entry["text"].as_str());
+            if let Some(id) = oid {
+                push_owner(id, sub);
+            }
+        }
+    }
+    out
+}
+
+fn target_to_card(raw_url: &str, title: &str, subtitle: Option<&str>, artwork: Option<String>, caps: Caps) -> Option<Value> {
+    let target = parse_link_or_id(raw_url)?;
+    let (id, kind, is_album_or_pl) = match target {
+        LinkTarget::Playlist(pl) => (pl.to_item_id(), if pl.is_album { "album" } else { "playlist" }, true),
+        LinkTarget::Artist(a) => (format!("artist:{a}"), "artist", false),
+        LinkTarget::OwnerLibrary(o) => (format!("owner:{o}"), "collection", false),
+        LinkTarget::Track(t) => (t.to_item_id(), "track", false),
+    };
+    let clean_title = clamp_title(title);
+    if clean_title.is_empty() || kind == "track" {
+        return None;
+    }
+    let mut item = json!({
+        "id": id,
+        "kind": kind,
+        "title": clean_title,
+        "open": true
+    });
+    if let Some(sub) = subtitle.map(clean).filter(|s| !s.is_empty()) {
+        item["subtitle"] = json!(sub);
+    }
+    if let Some(art) = artwork {
+        item["artwork"] = json!(art);
+    }
+    if is_album_or_pl && caps.item_actions {
+        item["actions"] = json!([]);
+    }
+    Some(item)
+}
+
+fn parse_banner_block(
+    block: &Value,
+    entities: &Entities<'_>,
+    caps: Caps,
+    allow: &HostAllowlist,
+    limit: usize,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut push_banner = |b: &Value| {
+        if out.len() >= limit {
+            return;
+        }
+        let url = b["url"].as_str().or_else(|| b["click_action"]["action"]["url"].as_str()).unwrap_or_default();
+        let title = b["title"].as_str().or_else(|| b["text"].as_str()).unwrap_or_default();
+        let sub = b["subtitle"].as_str().or_else(|| b["subtext"].as_str());
+        if let Some(item) = target_to_card(url, title, sub, extract_artwork(b, allow), caps) {
+            out.push(item);
+        }
+    };
+    if let Some(arr) = block["catalog_banner_ids"].as_array().or_else(|| block["banners_ids"].as_array()) {
+        for entry in arr {
+            let id_opt = entry.as_str().map(str::to_owned).or_else(|| entry.as_i64().map(|n| n.to_string()));
+            if let Some(id) = id_opt
+                && let Some(b) = entities.banners.get(&id)
+            {
+                push_banner(b);
+            }
+        }
+        return out;
+    }
+    if let Some(arr) = block["catalog_banners"].as_array().or_else(|| block["banners"].as_array()) {
+        for b in arr {
+            push_banner(b);
+        }
+    }
+    out
+}
+
+fn parse_links_block(
+    block: &Value,
+    entities: &Entities<'_>,
+    caps: Caps,
+    allow: &HostAllowlist,
+    limit: usize,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut push_link = |l: &Value| {
+        if out.len() >= limit {
+            return;
+        }
+        let url = l["url"].as_str().unwrap_or_default();
+        let title = l["title"].as_str().unwrap_or_default();
+        let sub = l["subtitle"].as_str();
+        if let Some(item) = target_to_card(url, title, sub, extract_artwork(l, allow), caps) {
+            out.push(item);
+        }
+    };
+    if let Some(arr) = block["links_ids"].as_array().or_else(|| block["link_ids"].as_array()) {
+        for entry in arr {
+            if let Some(id) = entry.as_str()
+                && let Some(l) = entities.links.get(id)
+            {
+                push_link(l);
+            }
+        }
+        return out;
+    }
+    if let Some(arr) = block["links"].as_array() {
+        for l in arr {
+            push_link(l);
+        }
+    }
+    out
+}
+
+/// Build an inline-expandable "Микс по артистам" section from artists already present
+/// in the catalog response (`resp.artists` and `resp.audios[].main_artists`), requiring
+/// zero extra HTTPS roundtrips.
+pub fn build_artist_mix_tiles(resp: &Value, caps: Caps, allow: &HostAllowlist, limit: usize) -> Vec<Value> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    if let Some(arr) = resp["artists"].as_array() {
+        for a in arr {
+            if out.len() >= limit {
+                return out;
+            }
+            if let Some(id) = a["id"].as_str().filter(|s| valid_artist_id(s))
+                && let Some(name) = a["name"].as_str()
+                && seen.insert(id.to_owned())
+                && let Some(tile) = artist_mix_tile(id, name, extract_artwork(a, allow), caps)
+            {
+                out.push(tile);
+            }
+        }
+    }
+    if let Some(arr) = resp["audios"].as_array() {
+        for track in arr {
+            if out.len() >= limit {
+                return out;
+            }
+            let art = extract_artwork(track, allow);
+            if let Some(artists) = track["main_artists"].as_array() {
+                for a in artists {
+                    if out.len() >= limit {
+                        return out;
+                    }
+                    if let Some(id) = a["id"].as_str().filter(|s| valid_artist_id(s))
+                        && let Some(name) = a["name"].as_str()
+                        && seen.insert(id.to_owned())
+                        && let Some(tile) = artist_mix_tile(id, name, extract_artwork(a, allow).or_else(|| art.clone()), caps)
+                    {
+                        out.push(tile);
+                    }
+                }
             }
         }
     }
@@ -597,7 +917,7 @@ pub fn parse_catalog_sections(
             }
             continue;
         }
-        if matches!(dt, "none" | "placeholders" | "radiostations" | "action" | "links" | "music_owners" | "music_banners") {
+        if matches!(dt, "none" | "placeholders" | "radiostations" | "action") {
             continue;
         }
         let raw_title = block["layout"]["title"]
@@ -611,17 +931,27 @@ pub fn parse_catalog_sections(
             None => match dt {
                 "music_audios" | "audios" => caps.lang.text("Треки", "Tracks").to_owned(),
                 "music_playlists" | "playlists" => caps.lang.text("Плейлисты", "Playlists").to_owned(),
+                "music_albums" | "albums" => caps.lang.text("Альбомы", "Albums").to_owned(),
                 "music_recommended_playlists" | "recommended_playlists" => {
                     caps.lang.text("Слушайте друг друга", "Friend picks").to_owned()
                 }
-                "audio_stream_mixes" | "music_stream_mixes" | "mixes" | "stream_mixes" => {
+                "audio_stream_mixes" | "music_stream_mixes" | "mixes" | "music_mixes" | "stream_mixes" => {
                     caps.lang.text("Миксы", "Mixes").to_owned()
                 }
                 "artist" | "music_artists" => caps.lang.text("Исполнители", "Artists").to_owned(),
-                _ => continue,
+                "music_owners" => caps.lang.text("Музыка друзей", "Friends' music").to_owned(),
+                "catalog_banners" | "music_banners" => caps.lang.text("Подборка", "Featured").to_owned(),
+                "links" => caps.lang.text("Разделы", "Curated").to_owned(),
+                _ => {
+                    if summary.unparsed_shapes.len() < 4 && !dt.is_empty() {
+                        summary.unparsed_shapes.push(format!("{dt}:skip"));
+                    }
+                    continue;
+                }
             },
         };
         let title_lc = title.to_lowercase();
+        let is_artist_mix = title_lc.contains("микс по артист") || title_lc.contains("artist mix");
         let (layout, items) = match dt {
             "music_audios" | "audios" => (
                 "rows".to_owned(),
@@ -631,18 +961,39 @@ pub fn parse_catalog_sections(
                 "grid".to_owned(),
                 parse_playlist_block(block, &entities, caps, allow, uid, default_limit),
             ),
+            "music_albums" | "albums" => (
+                "grid".to_owned(),
+                parse_album_block(block, &entities, caps, allow, uid, default_limit),
+            ),
             "music_recommended_playlists" | "recommended_playlists" => {
                 parse_friend_block(block, &entities, caps, allow, uid, my_lib, mode, 6)
             }
             "audio_stream_mixes" | "music_stream_mixes" | "mixes" | "music_mixes" | "stream_mixes" => (
                 "grid".to_owned(),
-                parse_mix_block(block, &entities, allow, 8),
+                parse_mix_block(block, &entities, allow, caps, is_artist_mix, 8),
             ),
             "artist" | "music_artists" => (
                 "grid".to_owned(),
                 parse_artist_block(block, &entities, allow, 6),
             ),
-            _ => continue,
+            "music_owners" => (
+                "rows".to_owned(),
+                parse_owner_block(block, &entities, caps, allow, 6),
+            ),
+            "catalog_banners" | "music_banners" => (
+                "grid".to_owned(),
+                parse_banner_block(block, &entities, caps, allow, 6),
+            ),
+            "links" => (
+                "rows".to_owned(),
+                parse_links_block(block, &entities, caps, allow, 6),
+            ),
+            _ => {
+                if summary.unparsed_shapes.len() < 4 && !dt.is_empty() {
+                    summary.unparsed_shapes.push(format!("{dt}:skip"));
+                }
+                continue;
+            }
         };
         if items.is_empty() {
             if summary.unparsed_shapes.len() < 4
@@ -688,17 +1039,23 @@ pub fn parse_block_items_page(
 
     let tracks = parse_audio_block(block, &entities, caps, allow, my_lib, mode, 60);
     let playlists = parse_playlist_block(block, &entities, caps, allow, uid, 60);
-    let mixes = parse_mix_block(block, &entities, allow, 60);
+    let albums = parse_album_block(block, &entities, caps, allow, uid, 60);
+    let mixes = parse_mix_block(block, &entities, allow, caps, false, 60);
     let artists = parse_artist_block(block, &entities, allow, 60);
+    let owners = parse_owner_block(block, &entities, caps, allow, 60);
 
     let (items, is_grid, all_tracks) = if !tracks.is_empty() && (dt.contains("audio") || playlists.is_empty()) {
         (tracks, false, true)
     } else if !playlists.is_empty() {
         (playlists, true, false)
+    } else if !albums.is_empty() {
+        (albums, true, false)
     } else if !mixes.is_empty() {
         (mixes, true, false)
     } else if !artists.is_empty() {
         (artists, true, false)
+    } else if !owners.is_empty() {
+        (owners, false, false)
     } else {
         let (_, friends) = parse_friend_block(block, &entities, caps, allow, uid, my_lib, mode, 40);
         (friends, false, false)
@@ -791,6 +1148,52 @@ pub fn vk_mix_hero(caps: Caps) -> Value {
     })
 }
 
+/// Preserve sections beyond `honeyamp`'s 12-section limit as linkable cards in the last slot.
+fn fold_overflow_sections(mut sections: Vec<ParsedSection>, caps: Caps, max_sec: usize) -> Vec<ParsedSection> {
+    if sections.len() <= max_sec || max_sec < 2 {
+        return sections;
+    }
+    let overflow: Vec<ParsedSection> = sections.drain((max_sec - 1)..).collect();
+    let mut cards = Vec::new();
+    let mut seen_ids = HashSet::new();
+    for sec in overflow {
+        let Some(link_id) = sec.link else {
+            continue;
+        };
+        if !seen_ids.insert(link_id.clone()) {
+            continue;
+        }
+        let title = clamp_title(&sec.title);
+        if title.is_empty() {
+            continue;
+        }
+        let mut card = json!({
+            "id": link_id,
+            "kind": "collection",
+            "title": title,
+            "subtitle": caps.lang.text("Открыть раздел", "Open section"),
+            "open": true,
+            "play": false
+        });
+        if let Some(art) = sec.items.iter().find_map(|i| i["artwork"].as_str()) {
+            card["artwork"] = json!(art);
+        }
+        cards.push(card);
+        if cards.len() >= 12 {
+            break;
+        }
+    }
+    if !cards.is_empty() {
+        sections.push(ParsedSection {
+            title: caps.lang.text("Ещё разделы", "More sections").to_owned(),
+            layout: "rows".to_owned(),
+            items: cards,
+            link: None,
+        });
+    }
+    sections
+}
+
 pub fn assemble_page(
     sections: Vec<ParsedSection>,
     caps: Caps,
@@ -799,6 +1202,7 @@ pub fn assemble_page(
 ) -> Value {
     let mut p = Page::default();
     let max_sec = max_sections.min(MAX_PAGE_SECTIONS);
+    let sections = fold_overflow_sections(sections, caps, max_sec);
     let max_it = max_items.min(MAX_PAGE_ITEMS);
     let mut used_items = 0usize;
     let mut used_sections = 0usize;

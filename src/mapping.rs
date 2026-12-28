@@ -243,7 +243,7 @@ pub fn valid_catalog_cursor(s: &str) -> bool {
 }
 
 pub fn valid_mix_id(s: &str) -> bool {
-    (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
 }
 
 /// Target parsed from a pasted VK Music URL or canonical plugin ID.

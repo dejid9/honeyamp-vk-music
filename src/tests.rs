@@ -11,7 +11,7 @@ fn manifest_validates_against_honeyamp_050() {
     let raw = include_bytes!("../plugin.json");
     let manifest = Manifest::parse(raw).expect("plugin.json must validate against honeyamp 525149e2");
     assert_eq!(manifest.id, "dejid9.vk-music");
-    assert_eq!(manifest.version.to_string(), "0.4.8");
+    assert_eq!(manifest.version.to_string(), "0.4.9");
     assert_eq!(manifest.runtime, honeyamp_plugins::manifest::Runtime::Wasm);
     assert!(manifest.account.is_none());
     assert_eq!(manifest.provides["honeyamp.playback"].to_string(), "1.2.0");
@@ -1137,4 +1137,80 @@ fn buffered_audio_emits_buffered_when_supported_and_sequential_otherwise() {
     .unwrap();
     assert_eq!(old_out["stream"]["sequential"], true);
     assert!(old_out["stream"].get("buffered").is_none());
+}
+
+#[test]
+fn catalog_adds_artist_mix_owners_albums_banners_and_folds_overflow() {
+    assert!(valid_mix_id("artist:12345"));
+    assert!(!valid_mix_id("artist/12345"));
+    let caps = Caps::from_params(&json!({"locale": "ru", "links": true, "item_actions": true, "queue_metadata": true, "stream_details": true}));
+    let allow = HostAllowlist::global();
+
+    let resp = json!({
+        "catalog": {
+            "sections": [{
+                "id": "explore",
+                "blocks": [
+                    {"id": "b_ban", "data_type": "catalog_banners", "catalog_banner_ids": ["bn1"]},
+                    {"id": "h_own", "data_type": "none", "layout": {"name": "header", "title": "Музыка друзей"}},
+                    {"id": "b_own", "data_type": "music_owners", "music_owners_ids": [42]},
+                    {"id": "h_alb", "data_type": "none", "layout": {"name": "header", "title": "Новые альбомы"}},
+                    {"id": "b_alb", "data_type": "music_albums", "albums_ids": ["-1_77"]},
+                    {"id": "h_am", "data_type": "none", "layout": {"name": "header", "title": "Микс по артистам"}},
+                    {"id": "b_am", "data_type": "audio_stream_mixes", "audio_stream_mix_items": [
+                        {"artist_id": "123456", "name": "CG5", "photo": {"photo_300": "https://sun9-51.vkuserphoto.ru/cg5.jpg"}}
+                    ]}
+                ]
+            }]
+        },
+        "catalog_banners": [
+            {"id": "bn1", "title": "Подборка недели", "url": "https://vk.ru/music/playlist/-1_99", "photo": {"photo_300": "https://sun9-51.vkuserphoto.ru/bn.jpg"}}
+        ],
+        "profiles": [{"id": 42, "first_name": "Иван", "last_name": "Петров"}],
+        "albums": [{"owner_id": -1, "id": 77, "title": "Альбом 2026", "count": 10}],
+        "artists": [{"id": "777", "name": "Vylet", "photo": {"photo_300": "https://sun9-51.vkuserphoto.ru/vylet.jpg"}}]
+    });
+    let (sections, summary) = parse_catalog_sections(&resp, true, caps, allow, 334765553, None, PlaybackMode::Auto);
+    assert_eq!(sections.len(), 4);
+    assert!(summary.has_artist_mix);
+    assert_eq!(sections[0].items[0]["id"], "playlist:-1:99");
+    assert_eq!(sections[1].items[0]["id"], "owner:42");
+    assert_eq!(sections[2].items[0]["kind"], "album");
+    assert_eq!(sections[3].items[0]["id"], "artist_mix:123456");
+    assert_eq!(sections[3].items[0]["kind"], "playlist");
+
+    // Fallback artist mix tiles come straight from catalog artists/audios.
+    let tiles = build_artist_mix_tiles(&resp, caps, allow, 6);
+    assert_eq!(tiles.len(), 1);
+    assert_eq!(tiles[0]["id"], "artist_mix:777");
+    assert_eq!(tiles[0]["kind"], "playlist");
+
+    // Detail handler for artist_mix:<id> calls audio.getAudiosByArtist.
+    let detail_req = start_detail("artist_mix:777", 334765553, 0, caps, PlaybackMode::Auto, TrackLayout::Rows, Value::Null, json!(["remixsid"])).unwrap();
+    assert!(detail_req["$call"]["params"]["path"].as_str().unwrap().contains("audio.getAudiosByArtist"));
+    assert_eq!(detail_req["$call"]["params"]["form"]["artist_id"], "777");
+
+    // Overflow past MAX_PAGE_SECTIONS (12) folds into section #12 "Ещё разделы" with valid links.
+    let many: Vec<ParsedSection> = (0..15)
+        .map(|i| ParsedSection {
+            title: format!("Секция {i}"),
+            layout: "rows".to_owned(),
+            items: vec![json!({
+                "id": format!("collection:{i}"),
+                "kind": "collection",
+                "title": format!("Пункт {i}"),
+                "open": true,
+                "play": false
+            })],
+            link: Some(format!("cat:blk_{i}")),
+        })
+        .collect();
+    let page = assemble_page(many, caps, MAX_PAGE_SECTIONS, MAX_PAGE_ITEMS);
+    assert_eq!(page["sections"].as_array().unwrap().len(), MAX_PAGE_SECTIONS);
+    assert_eq!(page["sections"][11]["title"], "Ещё разделы");
+    assert_eq!(page["sections"][11]["items"].as_array().unwrap().len(), 4);
+    assert_eq!(page["sections"][11]["items"][0]["id"], "cat:blk_11");
+    honeyamp_plugins::source::Request::Browse { tab: "explore".into(), cursor: None }
+        .reply(page)
+        .expect("explore page with overflow section must pass honeyamp schema validation");
 }
