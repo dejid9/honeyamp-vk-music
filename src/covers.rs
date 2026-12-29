@@ -237,10 +237,6 @@ pub fn normalize_title_and_versions(raw: &str) -> (String, BTreeSet<&'static str
     (cleaned.trim().to_owned(), versions)
 }
 
-pub fn normalize_match_text(raw: &str) -> String {
-    normalize_title_and_versions(raw).0
-}
-
 fn contains_phrase(haystack: &str, needle: &str) -> bool {
     if haystack == needle {
         return true;
