@@ -1,0 +1,49 @@
+{
+  "schema": 1,
+  "source": "dejid9.catalog",
+  "revision": 1,
+  "expires": 1801168081,
+  "releases": [
+    {
+      "id": "dejid9.vk-music",
+      "version": "0.6.0",
+      "url": "https://raw.githubusercontent.com/dejid9/honeyamp-vk-music/feat/wasm/catalog/packages/dejid9.vk-music-0.6.0.hamp",
+      "size": 1135910,
+      "sha256": [
+        172,
+        92,
+        53,
+        189,
+        206,
+        252,
+        182,
+        181,
+        156,
+        142,
+        185,
+        45,
+        184,
+        137,
+        123,
+        215,
+        97,
+        33,
+        195,
+        32,
+        56,
+        8,
+        180,
+        202,
+        204,
+        34,
+        63,
+        101,
+        66,
+        17,
+        31,
+        201
+      ]
+    }
+  ],
+  "revoked": []
+}

@@ -1,0 +1,4 @@
+plugins.json -text
+plugins.json.names -text
+*.sig binary
+*.hamp binary
