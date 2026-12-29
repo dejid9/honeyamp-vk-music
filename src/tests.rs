@@ -9,9 +9,15 @@ use honeyamp_plugins::Manifest;
 #[test]
 fn manifest_validates_against_honeyamp_050() {
     let raw = include_bytes!("../plugin.json");
-    let manifest = Manifest::parse(raw).expect("plugin.json must validate against honeyamp 525149e2");
+    let manifest = Manifest::parse(raw).expect("plugin.json must validate against honeyamp 46df90b6");
     assert_eq!(manifest.id, "dejid9.vk-music");
-    assert_eq!(manifest.version.to_string(), "0.5.1");
+    assert_eq!(manifest.version.to_string(), "0.6.0");
+    assert!(
+        manifest
+            .description
+            .as_deref()
+            .is_some_and(|d| d.contains("https://github.com/dejid9/honeyamp-vk-music/releases"))
+    );
     assert_eq!(manifest.runtime, honeyamp_plugins::manifest::Runtime::Wasm);
     assert!(manifest.account.is_none());
     assert_eq!(manifest.provides["honeyamp.playback"].to_string(), "1.2.0");
@@ -880,7 +886,7 @@ fn pl_meta_cache_skips_extra_http_call_on_page_2_and_strips_access_key() {
         "main_artists": [{"name": "Test Artist"}],
         "photo": {"photo_300": "https://sun9-51.vkuserphoto.ru/cover.jpg"}
     });
-    let sanitized = sanitize_pl_meta_for_cache(&raw_meta, HostAllowlist::global()).unwrap();
+    let sanitized = sanitize_pl_meta_for_cache(&raw_meta, 334765553, false, HostAllowlist::global()).unwrap();
     assert!(!sanitized.to_string().contains("SECRET_KEY_NEVER_STORE"));
     assert_eq!(sanitized["title"], "Big Playlist");
     assert_eq!(sanitized["artist"], "Test Artist");
@@ -1050,6 +1056,16 @@ fn lazy_cover_lookup_checks_vk_then_itunes_then_deezer_without_leaking_secrets_o
     let allow = HostAllowlist::global();
     assert!(cover_matches("Vylet", "BONNIE", "Vylet Pony", "BONNIE (Remaster)"));
     assert!(!cover_matches("Vylet", "BONNIE", "Other Band", "Completely Different"));
+    // Strict Picard-inspired scoring rejects stopword/single-token, substring, version, and duration mismatches.
+    assert!(!cover_matches("The Weeknd", "Blinding Lights", "The Beatles", "Blinding Lights"));
+    assert!(!cover_matches("Lil Nas X", "Industry Baby", "Lil Wayne", "Industry Baby"));
+    assert!(!cover_matches("Artist", "Love", "Artist", "Love Story"));
+    assert!(!cover_matches("Artist", "Song", "Artist", "Song (Remix)"));
+    assert!(!cover_matches("Artist", "Song (Live)", "Artist", "Song"));
+    assert!(cover_matches("Artist feat. Guest", "Song (Official Audio)", "Artist", "Song"));
+    let strict_q = TrackQuery { artist: "Vylet", title: "BONNIE", album: Some("Cutiemarks"), duration_s: Some(262) };
+    assert!(covers::score_track_candidate(&strict_q, "Vylet Pony", "BONNIE", Some("Cutiemarks"), Some(263)).is_some());
+    assert!(covers::score_track_candidate(&strict_q, "Vylet Pony", "BONNIE", Some("Cutiemarks"), Some(290)).is_none());
 
     // Cache enforces max cap and preserves negative hits.
     let mut cache = Value::Null;
@@ -1062,11 +1078,12 @@ fn lazy_cover_lookup_checks_vk_then_itunes_then_deezer_without_leaking_secrets_o
 
     // Parsers validate host allowlist and upgrade iTunes size to 600x600.
     let vk_alb = json!({"items": [{"title": "BONNIE", "main_artists": [{"name": "Vylet"}], "photo": {"photo_300": "https://sun9-51.vkuserphoto.ru/alb.jpg"}}]});
-    assert_eq!(pick_vk_album_cover(&vk_alb, "Vylet", "BONNIE", allow).as_deref(), Some("https://sun9-51.vkuserphoto.ru/alb.jpg"));
-    let itunes = json!({"results": [{"artistName": "Vylet", "trackName": "BONNIE", "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/x/100x100bb.jpg"}]});
-    assert_eq!(pick_itunes_cover(&itunes, "Vylet", "BONNIE", allow).as_deref(), Some("https://is1-ssl.mzstatic.com/image/thumb/x/600x600bb.jpg"));
-    let deezer = json!({"data": [{"artist": {"name": "Vylet"}, "title": "BONNIE", "album": {"cover_big": "https://cdn-images.dzcdn.net/images/cover/abc/500x500-000000-80-0-0.jpg"}}]});
-    assert_eq!(pick_deezer_cover(&deezer, "Vylet", "BONNIE", allow).as_deref(), Some("https://cdn-images.dzcdn.net/images/cover/abc/500x500-000000-80-0-0.jpg"));
+    let bq = TrackQuery { artist: "Vylet", title: "BONNIE", album: None, duration_s: Some(262) };
+    assert_eq!(pick_vk_album_cover(&vk_alb, &bq, allow).as_deref(), Some("https://sun9-51.vkuserphoto.ru/alb.jpg"));
+    let itunes = json!({"results": [{"artistName": "Vylet", "trackName": "BONNIE", "trackTimeMillis": 262000, "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/x/100x100bb.jpg"}]});
+    assert_eq!(pick_itunes_cover(&itunes, &bq, allow).as_deref(), Some("https://is1-ssl.mzstatic.com/image/thumb/x/600x600bb.jpg"));
+    let deezer = json!({"data": [{"artist": {"name": "Vylet"}, "title": "BONNIE", "duration": 262, "album": {"cover_big": "https://cdn-images.dzcdn.net/images/cover/abc/500x500-000000-80-0-0.jpg"}}]});
+    assert_eq!(pick_deezer_cover(&deezer, &bq, allow).as_deref(), Some("https://cdn-images.dzcdn.net/images/cover/abc/500x500-000000-80-0-0.jpg"));
 
     // Full lazy resolve flow: track without VK artwork -> VK miss -> iTunes miss -> Deezer hit -> cache -> audio.getById -> stream with artwork.
     let signed_url = "https://psv4.vkuseraudio.ru/s/v1/amp2/secret.mp3?extra=1";
@@ -1118,6 +1135,7 @@ fn lazy_cover_lookup_checks_vk_then_itunes_then_deezer_without_leaking_secrets_o
     .unwrap();
     let save_set = resume_resolve_cover_save_read(&save_read["$call"]["state"], &json!({"result": {"value": null}}), Lang::Ru).unwrap();
     assert_eq!(save_set["$call"]["params"]["key"], COVER_CACHE_KEY);
+    assert_eq!(save_set["$call"]["params"]["value"][0]["k"], "v2:-173135991:55");
     let refetch = finish_resolve_with_cover(&save_set["$call"]["state"], Lang::Ru).unwrap();
     let final_stream = resume_resolve(
         &refetch["$call"]["state"],
@@ -1207,6 +1225,129 @@ fn collection_shelves_and_library_queue_ids_match_yandex_and_honeyamp_cache_rule
     assert_eq!(page0["queue_ids"].as_array().unwrap().len(), 45);
     assert_eq!(page0["items"][0]["id"], page0["queue_ids"][0]);
     assert_eq!(page0["items"][39]["id"], page0["queue_ids"][39]);
+}
+
+#[test]
+fn service_playlist_edits_add_remove_and_choices_validate_against_honeyamp_050() {
+    let params = json!({
+        "locale": "ru",
+        "links": true,
+        "collection_query": true,
+        "collection_tracks": true,
+        "roles": true,
+        "queue_ids": true,
+        "liked_collection": true,
+        "playlist_edits": true,
+        "playlist_add_for_queue_ids": true,
+        "playlist_add_for_recent": true,
+        "buffered_audio": true
+    });
+    let desc = describe(&params, &json!({"start": "home"}));
+    assert_eq!(desc["playlist_add_for_recent"], true);
+    honeyamp_plugins::source::Request::Describe
+        .reply(desc)
+        .expect("describe with playlist_add_for_recent must pass honeyamp 0.5.0 schema");
+
+    // Owned playlist detail offers add on playable tracks and remove on both playable & unavailable entries.
+    let detail_state = json!({
+        "uid": 334765553,
+        "page": 0,
+        "pl_id": "playlist:334765553:7",
+        "detail_id": "playlist:334765553:7",
+        "owner_id": 334765553,
+        "playlist_id": 7,
+        "is_album": false,
+        "caps": params,
+        "sequential": true,
+        "grid_tracks": "rows",
+        "my_lib": {"keys": [], "fps": []}
+    });
+    let tracks_resp = json!({
+        "count": 2,
+        "items": [
+            {"owner_id": -10, "id": 100, "artist": "A", "title": "Playable", "duration": 180, "is_licensed": true},
+            {"owner_id": -10, "id": 200, "artist": "B", "title": "Dead", "duration": 180, "content_restricted": 1}
+        ]
+    });
+    let owned_meta = json!({"playlist": {"owner_id": 334765553, "id": 7, "title": "My Mix"}});
+    let reply = format_playlist_reply(&detail_state, &tracks_resp, Some(&owned_meta));
+    assert_eq!(reply["items"][0]["playlist_edit"]["add"], true);
+    assert_eq!(
+        reply["items"][0]["playlist_edit"]["remove"],
+        json!({"playlist": "playlist:334765553:7", "title": "My Mix", "entry": "-10:100:0"})
+    );
+    assert!(reply["items"][1]["playlist_edit"].get("add").is_none());
+    assert_eq!(reply["items"][1]["playlist_edit"]["remove"]["entry"], "-10:200:1");
+    honeyamp_plugins::source::Request::Detail { id: "playlist:334765553:7".into(), cursor: None }
+        .reply(reply)
+        .expect("owned playlist detail with edits must pass honeyamp 0.5.0 schema");
+
+    // Followed copy (`original` object) must NOT offer removal.
+    let followed_meta = json!({"playlist": {"owner_id": 334765553, "id": 7, "title": "Copy", "original": {"owner_id": -55, "playlist_id": 9}}});
+    let followed_reply = format_playlist_reply(&detail_state, &tracks_resp, Some(&followed_meta));
+    assert!(followed_reply["items"][0]["playlist_edit"].get("remove").is_none());
+
+    // playlist_choices filters to writable owned playlists only and deduplicates.
+    let choices_req = start_playlist_choices(
+        &json!({"selection": {"kind": "track", "id": "track:-10:100"}, "cursor": null}),
+        334765553,
+        Lang::Ru,
+        json!(["remixsid"]),
+    )
+    .unwrap();
+    let choices_reply = resume_playlist_choices(
+        &choices_req["$call"]["state"],
+        &json!({"result": {"status": 200, "text": json!({"response": {"count": 3, "items": [
+            {"owner_id": 334765553, "id": 7, "title": "My Mix", "count": 2},
+            {"owner_id": 334765553, "id": 7, "title": "My Mix Dup", "count": 2},
+            {"owner_id": 334765553, "id": 8, "title": "Followed", "count": 5, "original": {"owner_id": -1, "playlist_id": 2}},
+            {"owner_id": -99, "id": 9, "title": "Foreign", "count": 4}
+        ]}}).to_string()}}),
+        Lang::Ru,
+    )
+    .unwrap();
+    assert_eq!(choices_reply["items"].as_array().unwrap().len(), 1);
+    assert_eq!(choices_reply["items"][0]["id"], "playlist:334765553:7");
+
+    // playlist_edit rejects foreign playlist and detects shifted entry before deleting.
+    let denied = start_playlist_edit(
+        &json!({"selection": {"kind": "track", "id": "track:-10:100"}, "op": "add", "playlist": "playlist:-99:9"}),
+        334765553,
+        Lang::Ru,
+        json!(["remixsid"]),
+    )
+    .unwrap();
+    assert_eq!(denied, json!({"ok": false, "error": "not_allowed"}));
+
+    let rm_start = start_playlist_edit(
+        &json!({"selection": {"kind": "track", "id": "track:-10:100"}, "op": "remove", "playlist": "playlist:334765553:7", "entry": "-10:100:0"}),
+        334765553,
+        Lang::Ru,
+        json!(["remixsid"]),
+    )
+    .unwrap();
+    assert_eq!(rm_start["$call"]["state"]["op"], "playlist_edit_verify");
+    let changed = resume_playlist_edit_verify(
+        &rm_start["$call"]["state"],
+        &json!({"result": {"status": 200, "text": json!({"response": {"count": 1, "items": [{"owner_id": -10, "id": 999}]}}).to_string()}}),
+        Lang::Ru,
+    )
+    .unwrap();
+    assert_eq!(changed, json!({"ok": false, "error": "changed"}));
+    let rm_call = resume_playlist_edit_verify(
+        &rm_start["$call"]["state"],
+        &json!({"result": {"status": 200, "text": json!({"response": {"count": 1, "items": [{"owner_id": -10, "id": 100}]}}).to_string()}}),
+        Lang::Ru,
+    )
+    .unwrap();
+    assert!(rm_call["$call"]["params"]["path"].as_str().unwrap().contains("audio.removeFromPlaylist"));
+    let rm_ok = resume_playlist_edit_done(
+        &rm_call["$call"]["state"],
+        &json!({"result": {"status": 200, "text": json!({"response": {"id": 7}}).to_string()}}),
+        Lang::Ru,
+    )
+    .unwrap();
+    assert_eq!(rm_ok, json!({"ok": true}));
 }
 
 #[test]

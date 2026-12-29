@@ -104,6 +104,9 @@ pub struct Caps {
     pub queue_ids: bool,
     pub collection_tracks: bool,
     pub roles: bool,
+    pub playlist_edits: bool,
+    pub playlist_add_for_queue_ids: bool,
+    pub playlist_add_for_recent: bool,
 }
 
 impl Caps {
@@ -130,6 +133,9 @@ impl Caps {
             queue_ids: params["queue_ids"] == true,
             collection_tracks: params["collection_tracks"] == true,
             roles: params["roles"] == true,
+            playlist_edits: params["playlist_edits"] == true,
+            playlist_add_for_queue_ids: params["playlist_add_for_queue_ids"] == true,
+            playlist_add_for_recent: params["playlist_add_for_recent"] == true,
         }
     }
 }
@@ -786,6 +792,9 @@ pub fn track_item_inner(
     }
     if caps.item_actions && can_play {
         item["actions"] = like_actions(liked == Some(true));
+    }
+    if caps.playlist_edits && can_play {
+        item["playlist_edit"] = json!({"add": true});
     }
     if include_queue_metadata
         && caps.queue_metadata

@@ -5,8 +5,9 @@ mod mapping;
 mod vk;
 
 use covers::{
-    COVER_CACHE_KEY, CoverLookupMode, cover_cache_lookup, cover_cache_upsert, deezer_search_call,
-    itunes_search_call, pick_deezer_cover, pick_itunes_cover, pick_vk_album_cover, search_query,
+    COVER_CACHE_KEY, CoverLookupMode, TrackQuery, cache_key as cover_cache_key, cover_cache_lookup,
+    cover_cache_upsert, deezer_search_call, itunes_search_call, pick_deezer_cover, pick_itunes_cover,
+    pick_vk_album_cover, search_query,
 };
 use catalog::{
     MAX_PAGE_ITEMS, MAX_PAGE_SECTIONS, ParsedSection, assemble_page, build_artist_mix_tiles, build_explore_fallback,
@@ -193,6 +194,8 @@ fn interface_call(v: &Value) -> Reply {
         ("honeyamp.music-source", "browse") => "browse",
         ("honeyamp.music-source", "detail") => "detail",
         ("honeyamp.music-source", "search") => "search",
+        ("honeyamp.music-source", "playlist_choices") => "playlist_choices",
+        ("honeyamp.music-source", "playlist_edit") => "playlist_edit",
         ("honeyamp.playback", "resolve") => "resolve",
         ("honeyamp.playback", "metadata") => "metadata",
         ("honeyamp.radio", "next") => "radio",
@@ -695,6 +698,9 @@ fn resume(v: &Value) -> Reply {
         "track_info" => resume_track_info(state, v, lang),
         "track_similar" => resume_track_similar(state, v, lang),
         "coll_shelf_done" => resume_coll_shelf(state, v, lang),
+        "playlist_choices_done" => resume_playlist_choices(state, v, lang),
+        "playlist_edit_verify" => resume_playlist_edit_verify(state, v, lang),
+        "playlist_edit_done" => resume_playlist_edit_done(state, v, lang),
         "mixed_exec_done" => resume_mixed_exec(state, v, lang),
         "mixed_tracks" => resume_mixed_step(state, v, lang, "track"),
         "mixed_albums" => resume_mixed_step(state, v, lang, "album"),
@@ -791,7 +797,7 @@ fn after_auth_ready(state: &Value, lang: Lang) -> Reply {
             CoverLookupMode::from_state(&state["cover_lookup"]),
         ),
         "radio" => start_radio(&state["params"], playback_mode(state), cookie_keys),
-        "browse" | "detail" | "search" => {
+        "browse" | "detail" | "search" | "playlist_choices" | "playlist_edit" => {
             if let Some(uid) = state["uid"].as_i64().filter(|n| *n > 0) {
                 let mut next = state.clone();
                 next["uid"] = json!(uid);
@@ -1065,6 +1071,8 @@ fn dispatch_after_cache(state: &Value) -> Reply {
     match source_op {
         "browse" => start_browse(params["tab"].as_str().unwrap_or("home"), uid, page, caps, mode, grid, my_lib, cookies),
         "search" => start_search(params["query"].as_str().unwrap_or_default().trim(), uid, page, caps, mode, grid, my_lib, cookies),
+        "playlist_choices" => start_playlist_choices(params, uid, caps.lang, cookies),
+        "playlist_edit" => start_playlist_edit(params, uid, caps.lang, cookies),
         _ => Err("Unknown music-source method.".into()),
     }
 }
@@ -1104,6 +1112,9 @@ pub fn describe(params: &Value, settings: &Value) -> Value {
     if caps.collection_tracks && caps.roles && descriptor["collection_query"].is_string() {
         descriptor["roles"]["collection_tracks"] = json!("library-tracks");
         descriptor["collection_query"] = json!("collection:shelves");
+    }
+    if caps.playlist_add_for_recent {
+        descriptor["playlist_add_for_recent"] = json!(true);
     }
     descriptor
 }
@@ -1714,7 +1725,10 @@ fn caps_json(caps: Caps) -> Value {
         "buffered_audio": caps.buffered_audio,
         "queue_ids": caps.queue_ids,
         "collection_tracks": caps.collection_tracks,
-        "roles": caps.roles
+        "roles": caps.roles,
+        "playlist_edits": caps.playlist_edits,
+        "playlist_add_for_queue_ids": caps.playlist_add_for_queue_ids,
+        "playlist_add_for_recent": caps.playlist_add_for_recent
     })
 }
 
@@ -1909,6 +1923,9 @@ fn resume_library_tracks_exec(state: &Value, v: &Value, lang: Lang) -> Reply {
         // Only emit `queue_ids` when the prefix matches page 0 items verbatim (live.rs:180).
         if valid && items.iter().zip(&qids).all(|(item, qid)| item["id"] == *qid) {
             reply["queue_ids"] = Value::Array(qids);
+            if caps.playlist_edits && caps.playlist_add_for_queue_ids && reply["liked_collection"] == true {
+                reply["playlist_add_for_queue_ids"] = json!(true);
+            }
         }
     }
     if compact_ok && (!cache_lib.keys.is_empty() || !cache_lib.fps.is_empty()) {
@@ -2214,7 +2231,7 @@ fn start_detail(id: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, g
             params.push(("access_key".into(), k.clone()));
         }
         let st = json!({
-            "uid": uid, "page": page, "pl_id": pl.to_item_id(), "owner_id": pl.owner_id,
+            "uid": uid, "page": page, "pl_id": pl.to_item_id(), "detail_id": id, "owner_id": pl.owner_id,
             "playlist_id": pl.id, "access_key": pl.access_key, "is_album": pl.is_album,
             "caps": caps_json(caps), "sequential": sequential, "grid_tracks": grid,
             "my_lib": my_lib, "cookie_keys": cookie_keys
@@ -2292,7 +2309,17 @@ fn pl_meta_cache_upsert(cache_val: &Value, key: &str, entry: Value) -> Value {
     Value::Array(list)
 }
 
-fn sanitize_pl_meta_for_cache(meta: &Value, allow: &HostAllowlist) -> Option<Value> {
+fn is_writable_vk_playlist_obj(pl_obj: &Value, uid: i64, is_album: bool) -> bool {
+    uid > 0
+        && !is_album
+        && pl_obj["owner_id"].as_i64() == Some(uid)
+        && pl_obj["id"].as_i64().is_some_and(|n| n > 0)
+        && !pl_obj["original"].is_object()
+        && pl_obj["is_generated"] != true
+        && pl_obj["type"].as_str() != Some("generated")
+}
+
+fn sanitize_pl_meta_for_cache(meta: &Value, uid: i64, is_album: bool, allow: &HostAllowlist) -> Option<Value> {
     let pl_obj = if meta["playlist"].is_object() {
         &meta["playlist"]
     } else if meta["id"].is_number() {
@@ -2301,7 +2328,7 @@ fn sanitize_pl_meta_for_cache(meta: &Value, allow: &HostAllowlist) -> Option<Val
         return None;
     };
     let title = pl_obj["title"].as_str().map(clean).filter(|s| !s.is_empty())?;
-    let mut out = json!({"title": title});
+    let mut out = json!({"title": title, "writable": is_writable_vk_playlist_obj(pl_obj, uid, is_album)});
     if let Some(art) = mapping::extract_artwork(pl_obj, allow) {
         out["artwork"] = json!(art);
     }
@@ -2371,7 +2398,12 @@ fn resume_pl_meta(state: &Value, v: &Value, lang: Lang) -> Reply {
         && reply["next_cursor"].is_string()
         && let Some(key) = pl_meta_cache_key(state)
         && let Some(raw_meta) = meta.as_ref()
-        && let Some(entry) = sanitize_pl_meta_for_cache(raw_meta, HostAllowlist::global())
+        && let Some(entry) = sanitize_pl_meta_for_cache(
+            raw_meta,
+            state["uid"].as_i64().unwrap_or(0),
+            state["is_album"] == true,
+            HostAllowlist::global(),
+        )
     {
         return Ok(json!({
             "$call": {
@@ -2436,7 +2468,7 @@ fn format_playlist_reply_with_cache(
             None
         }
     });
-    let (title, artwork, year, album_artist) = if let Some(obj) = pl_obj {
+    let (title, artwork, year, album_artist, writable) = if let Some(obj) = pl_obj {
         (
             obj["title"].as_str().map(clean).unwrap_or_default(),
             mapping::extract_artwork(obj, allow),
@@ -2445,6 +2477,7 @@ fn format_playlist_reply_with_cache(
                 .as_array()
                 .map(|arr| arr.iter().filter_map(|a| a["name"].as_str().map(clean)).collect::<Vec<_>>().join(", "))
                 .filter(|s| !s.is_empty()),
+            is_writable_vk_playlist_obj(obj, uid, is_album),
         )
     } else if let Some(c) = cached_meta {
         (
@@ -2452,10 +2485,13 @@ fn format_playlist_reply_with_cache(
             c["artwork"].as_str().map(str::to_owned),
             c["year"].as_u64().and_then(|y| u16::try_from(y).ok()),
             c["artist"].as_str().map(str::to_owned),
+            c["writable"] == true && !is_album,
         )
     } else {
-        (String::new(), None, None, None)
+        (String::new(), None, None, None, false)
     };
+    let detail_id = state["detail_id"].as_str().filter(|s| !s.is_empty()).unwrap_or(pl_id);
+    let safe_title: String = title.chars().take(512).collect();
     let override_info = (!title.is_empty()).then_some(AlbumOverride {
         id: pl_id,
         title: title.as_str(),
@@ -2467,11 +2503,12 @@ fn format_playlist_reply_with_cache(
     let total = tracks_resp["count"].as_u64().unwrap_or(0);
     let rows = vk_rows(tracks_resp);
     let base_idx = page.saturating_mul(PAGE_SIZE) as u16;
+    let abs_base = u64::from(page).saturating_mul(u64::from(PAGE_SIZE));
     let items: Vec<Value> = rows
         .iter()
         .enumerate()
         .filter_map(|(i, x)| {
-            track_item_mode(
+            let mut item = track_item_mode(
                 x,
                 caps,
                 allow,
@@ -2479,7 +2516,22 @@ fn format_playlist_reply_with_cache(
                 Some(base_idx.saturating_add(i as u16 + 1)),
                 override_info,
                 mode,
-            )
+            )?;
+            if caps.playlist_edits
+                && writable
+                && !safe_title.is_empty()
+                && !detail_id.is_empty()
+                && item["kind"] == "track"
+                && let Some(tid) = mapping::track_id_from_value(x)
+            {
+                let entry = format!("{}:{}:{}", tid.owner_id, tid.id, abs_base.saturating_add(i as u64));
+                item["playlist_edit"]["remove"] = json!({
+                    "playlist": detail_id,
+                    "title": safe_title,
+                    "entry": entry
+                });
+            }
+            Some(item)
         })
         .collect();
     let more = !rows.is_empty() && u64::from(page.saturating_add(1).saturating_mul(PAGE_SIZE)) < total;
@@ -2827,6 +2879,222 @@ fn resume_coll_shelf(state: &Value, v: &Value, lang: Lang) -> Reply {
         reply["action_labels"] = locale::action_labels(caps.lang);
     }
     Ok(reply)
+}
+
+const PLAYLIST_CHOICES_PAGE: u32 = 100;
+
+fn start_playlist_choices(params: &Value, uid: i64, lang: Lang, cookie_keys: Value) -> Reply {
+    let selection = &params["selection"];
+    if selection["kind"] != "track" || VkTrackId::parse_item_id(selection["id"].as_str().unwrap_or_default()).is_none() {
+        return Err("Invalid track.".into());
+    }
+    let offset = match &params["cursor"] {
+        Value::Null => 0u32,
+        Value::String(s) if !s.is_empty() && s.len() <= 6 && s.bytes().all(|b| b.is_ascii_digit()) => {
+            s.parse::<u32>().map_err(|_| "Invalid cursor.")?
+        }
+        _ => return Err("Invalid cursor.".into()),
+    };
+    let spec = api_spec(
+        "audio.getPlaylists",
+        vec![
+            ("owner_id".into(), uid.to_string()),
+            ("filters".into(), "owned".into()),
+            ("count".into(), PLAYLIST_CHOICES_PAGE.to_string()),
+            ("offset".into(), offset.to_string()),
+        ],
+    );
+    let st = json!({
+        "uid": uid,
+        "offset": offset,
+        "lang": lang_code(lang),
+        "cookie_keys": cookie_keys
+    });
+    call_vk_with_retry(spec, "playlist_choices_done", st, lang)
+}
+
+fn resume_playlist_choices(state: &Value, v: &Value, lang: Lang) -> Reply {
+    let resp = match unwrap_http_reply(v) {
+        Ok(r) => r,
+        Err(e) => return maybe_refresh(e, state, lang),
+    };
+    let uid = state["uid"].as_i64().unwrap_or(0);
+    let offset = state["offset"].as_u64().unwrap_or(0) as u32;
+    let total = resp["count"].as_u64().unwrap_or(0);
+    let rows = vk_rows(&resp);
+    let mut seen = HashSet::new();
+    let mut items = Vec::new();
+    for pl in rows {
+        if !is_writable_vk_playlist_obj(pl, uid, false) {
+            continue;
+        }
+        let Some(pid_num) = pl["id"].as_i64().filter(|n| *n > 0) else {
+            continue;
+        };
+        let title = clean(pl["title"].as_str().unwrap_or_default());
+        if title.is_empty() {
+            continue;
+        }
+        let pid = VkPlaylistId { owner_id: uid, id: pid_num, access_key: None, is_album: false };
+        let id = pid.to_item_id();
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let mut entry = json!({
+            "id": id,
+            "title": title.chars().take(512).collect::<String>()
+        });
+        if let Some(count) = pl["count"].as_u64() {
+            entry["subtitle"] = json!(locale::tracks_count(count, lang).chars().take(128).collect::<String>());
+        }
+        items.push(entry);
+        if items.len() >= PLAYLIST_CHOICES_PAGE as usize {
+            break;
+        }
+    }
+    let next_offset = u64::from(offset).saturating_add(rows.len() as u64);
+    let more = !rows.is_empty()
+        && if total > 0 {
+            next_offset < total
+        } else {
+            rows.len() as u64 == u64::from(PLAYLIST_CHOICES_PAGE)
+        };
+    Ok(json!({
+        "items": items,
+        "next_cursor": more.then(|| next_offset.to_string())
+    }))
+}
+
+fn parse_playlist_entry(raw: &str) -> Option<(i64, u64, u32)> {
+    let mut parts = raw.split(':');
+    let owner_id = parts.next()?.parse::<i64>().ok()?;
+    let track_id = parts.next()?.parse::<u64>().ok().filter(|n| *n > 0)?;
+    let abs_idx = parts.next()?.parse::<u32>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((owner_id, track_id, abs_idx))
+}
+
+fn playlist_edit_fail(code: &str) -> Value {
+    json!({"ok": false, "error": code})
+}
+
+fn map_playlist_write_error(err: VkError) -> Value {
+    match err {
+        VkError::Api(7 | 15 | 200) => playlist_edit_fail("not_allowed"),
+        VkError::Api(100 | 113 | 201) => playlist_edit_fail("unavailable"),
+        VkError::RateLimited(_) => playlist_edit_fail("unavailable"),
+        VkError::Network | VkError::NetworkCode(_) | VkError::InvalidResponse => playlist_edit_fail("uncertain"),
+        VkError::NetworkStatus(s) if s >= 500 => playlist_edit_fail("uncertain"),
+        _ => playlist_edit_fail("unavailable"),
+    }
+}
+
+fn start_playlist_edit(params: &Value, uid: i64, lang: Lang, cookie_keys: Value) -> Reply {
+    let selection = &params["selection"];
+    if selection["kind"] != "track" {
+        return Ok(playlist_edit_fail("not_allowed"));
+    }
+    let Some(tid) = selection["id"].as_str().and_then(VkTrackId::parse_item_id) else {
+        return Ok(playlist_edit_fail("not_allowed"));
+    };
+    let Some(pl) = params["playlist"].as_str().and_then(VkPlaylistId::parse_item_id) else {
+        return Ok(playlist_edit_fail("not_allowed"));
+    };
+    if uid <= 0 || pl.is_album || pl.owner_id != uid || pl.id <= 0 {
+        return Ok(playlist_edit_fail("not_allowed"));
+    }
+    match params["op"].as_str() {
+        Some("add") if params.get("entry").is_none() => {
+            let spec = api_spec(
+                "audio.addToPlaylist",
+                vec![
+                    ("owner_id".into(), uid.to_string()),
+                    ("playlist_id".into(), pl.id.to_string()),
+                    ("audio_ids".into(), format!("{}_{}", tid.owner_id, tid.id)),
+                ],
+            );
+            let st = json!({
+                "uid": uid,
+                "playlist_id": pl.id,
+                "track_owner": tid.owner_id,
+                "track_id": tid.id,
+                "cookie_keys": cookie_keys
+            });
+            call_vk_with_retry(spec, "playlist_edit_done", st, lang)
+        }
+        Some("remove") => {
+            let Some((entry_owner, entry_id, abs_idx)) = params["entry"].as_str().and_then(parse_playlist_entry) else {
+                return Ok(playlist_edit_fail("not_allowed"));
+            };
+            if entry_owner != tid.owner_id || entry_id != tid.id {
+                return Ok(playlist_edit_fail("not_allowed"));
+            }
+            let spec = api_spec(
+                "audio.get",
+                vec![
+                    ("owner_id".into(), uid.to_string()),
+                    ("album_id".into(), pl.id.to_string()),
+                    ("offset".into(), abs_idx.to_string()),
+                    ("count".into(), "1".into()),
+                ],
+            );
+            let st = json!({
+                "uid": uid,
+                "playlist_id": pl.id,
+                "track_owner": tid.owner_id,
+                "track_id": tid.id,
+                "cookie_keys": cookie_keys
+            });
+            call_vk_with_retry(spec, "playlist_edit_verify", st, lang)
+        }
+        _ => Ok(playlist_edit_fail("not_allowed")),
+    }
+}
+
+fn resume_playlist_edit_verify(state: &Value, v: &Value, lang: Lang) -> Reply {
+    let resp = match unwrap_http_reply(v) {
+        Ok(r) => r,
+        Err(VkError::AuthExpired) if state["refreshed"] != true => {
+            return maybe_refresh(VkError::AuthExpired, state, lang);
+        }
+        Err(_) => return Ok(playlist_edit_fail("unavailable")),
+    };
+    let uid = state["uid"].as_i64().unwrap_or(0);
+    let pid = state["playlist_id"].as_i64().unwrap_or(0);
+    let track_owner = state["track_owner"].as_i64().unwrap_or(0);
+    let track_id = state["track_id"].as_u64().unwrap_or(0);
+    let Some(row) = vk_rows(&resp).first() else {
+        return Ok(playlist_edit_fail("changed"));
+    };
+    if row["owner_id"].as_i64() != Some(track_owner) || row["id"].as_u64() != Some(track_id) {
+        return Ok(playlist_edit_fail("changed"));
+    }
+    let spec = api_spec(
+        "audio.removeFromPlaylist",
+        vec![
+            ("owner_id".into(), uid.to_string()),
+            ("playlist_id".into(), pid.to_string()),
+            ("audio_ids".into(), format!("{track_owner}_{track_id}")),
+        ],
+    );
+    let next = json!({
+        "uid": uid,
+        "playlist_id": pid,
+        "track_owner": track_owner,
+        "track_id": track_id,
+        "cookie_keys": state["cookie_keys"]
+    });
+    call_vk_with_retry(spec, "playlist_edit_done", next, lang)
+}
+
+fn resume_playlist_edit_done(state: &Value, v: &Value, lang: Lang) -> Reply {
+    match unwrap_http_reply(v) {
+        Ok(_) => Ok(json!({"ok": true})),
+        Err(VkError::AuthExpired) if state["refreshed"] != true => maybe_refresh(VkError::AuthExpired, state, lang),
+        Err(e) => Ok(map_playlist_write_error(e)),
+    }
 }
 
 fn resume_mixed_exec(state: &Value, v: &Value, lang: Lang) -> Reply {
@@ -3231,7 +3499,7 @@ fn resume_resolve_cover_cache(state: &Value, v: &Value, lang: Lang) -> Reply {
     let forced_seq = next["forced_seq"].as_bool();
     let mode = playback_mode(&next);
     if v["error"].is_null()
-        && let Some(hit) = cover_cache_lookup(&v["result"]["value"], &tid_label)
+        && let Some(hit) = cover_cache_lookup(&v["result"]["value"], &cover_cache_key(&tid_label))
     {
         if let Some(url) = hit {
             next["cached_cover"] = json!(url);
@@ -3299,14 +3567,22 @@ fn resume_resolve_cover_save_read(state: &Value, v: &Value, lang: Lang) -> Reply
     }))
 }
 
+fn cover_query_from_state(state: &Value) -> TrackQuery<'_> {
+    TrackQuery {
+        artist: state["artist"].as_str().unwrap_or_default(),
+        title: state["title"].as_str().unwrap_or_default(),
+        album: state["album"].as_str().filter(|s| !s.is_empty()),
+        duration_s: state["duration_s"].as_u64().filter(|s| *s > 0),
+    }
+}
+
 fn resume_resolve_cover_vk(state: &Value, v: &Value, lang: Lang) -> Reply {
     if is_timeout_or_denied(v) {
         return finish_resolve_with_cover(state, lang);
     }
-    let artist = state["artist"].as_str().unwrap_or_default();
-    let title = state["title"].as_str().unwrap_or_default();
+    let query = cover_query_from_state(state);
     if let Ok(resp) = unwrap_http_reply(v)
-        && let Some(url) = pick_vk_album_cover(&resp, artist, title, HostAllowlist::global())
+        && let Some(url) = pick_vk_album_cover(&resp, &query, HostAllowlist::global())
     {
         return save_cover_and_finish(state, Some(url), lang);
     }
@@ -3325,13 +3601,12 @@ fn resume_resolve_cover_itunes(state: &Value, v: &Value, lang: Lang) -> Reply {
     if is_timeout_or_denied(v) {
         return finish_resolve_with_cover(state, lang);
     }
-    let artist = state["artist"].as_str().unwrap_or_default();
-    let title = state["title"].as_str().unwrap_or_default();
+    let query = cover_query_from_state(state);
     if v["error"].is_null()
         && v["result"]["status"].as_u64() == Some(200)
         && let Some(text) = v["result"]["text"].as_str()
         && let Ok(parsed) = serde_json::from_str::<Value>(text)
-        && let Some(url) = pick_itunes_cover(&parsed, artist, title, HostAllowlist::global())
+        && let Some(url) = pick_itunes_cover(&parsed, &query, HostAllowlist::global())
     {
         return save_cover_and_finish(state, Some(url), lang);
     }
@@ -3348,13 +3623,12 @@ fn resume_resolve_cover_deezer(state: &Value, v: &Value, lang: Lang) -> Reply {
     if is_timeout_or_denied(v) {
         return finish_resolve_with_cover(state, lang);
     }
-    let artist = state["artist"].as_str().unwrap_or_default();
-    let title = state["title"].as_str().unwrap_or_default();
+    let query = cover_query_from_state(state);
     let found = if v["error"].is_null() && v["result"]["status"].as_u64() == Some(200) {
         v["result"]["text"]
             .as_str()
             .and_then(|t| serde_json::from_str::<Value>(t).ok())
-            .and_then(|parsed| pick_deezer_cover(&parsed, artist, title, HostAllowlist::global()))
+            .and_then(|parsed| pick_deezer_cover(&parsed, &query, HostAllowlist::global()))
     } else {
         None
     };
@@ -3436,23 +3710,27 @@ fn resume_resolve(state: &Value, v: &Value, lang: Lang) -> Reply {
             {
                 let artist = mapping::artist_names(raw);
                 let title = mapping::track_title(raw);
+                let album = raw["album"]["title"].as_str().map(clean).filter(|s| !s.is_empty());
+                let duration_s = raw["duration"].as_u64().filter(|s| *s > 0);
                 if let Some(q) = search_query(&artist, &title) {
                     let mut next_resolve = state.clone();
                     if let Some(obj) = next_resolve.as_object_mut() {
                         obj.remove("replay");
                     }
                     let lookup_state = json!({
-                        "cover_key": tid_label,
+                        "cover_key": cover_cache_key(tid_label),
                         "cover_mode": cover_mode.as_str(),
                         "artist": artist,
                         "title": title,
+                        "album": album,
+                        "duration_s": duration_s,
                         "query": q,
                         "next_resolve": next_resolve,
                         "cookie_keys": state["cookie_keys"]
                     });
                     // Signed audio URL is intentionally NOT placed in state; after lookup finishes,
                     // `audio.getById` runs again to retrieve a fresh URL.
-                    let spec = api_spec("audio.searchAlbums", vec![("q".into(), q), ("count".into(), "5".into())]);
+                    let spec = api_spec("audio.searchAlbums", vec![("q".into(), q), ("count".into(), "8".into())]);
                     return call_vk_with_retry(spec, "resolve_cover_vk", lookup_state, lang);
                 }
             }
