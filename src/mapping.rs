@@ -107,6 +107,8 @@ pub struct Caps {
     pub playlist_edits: bool,
     pub playlist_add_for_queue_ids: bool,
     pub playlist_add_for_recent: bool,
+    pub components: bool,
+    pub track_radio: bool,
 }
 
 impl Caps {
@@ -136,6 +138,8 @@ impl Caps {
             playlist_edits: params["playlist_edits"] == true,
             playlist_add_for_queue_ids: params["playlist_add_for_queue_ids"] == true,
             playlist_add_for_recent: params["playlist_add_for_recent"] == true,
+            components: params["components"] == true,
+            track_radio: params["track_radio"] == true,
         }
     }
 }

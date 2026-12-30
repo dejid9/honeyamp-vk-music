@@ -9,9 +9,9 @@ use honeyamp_plugins::Manifest;
 #[test]
 fn manifest_validates_against_honeyamp_050() {
     let raw = include_bytes!("../plugin.json");
-    let manifest = Manifest::parse(raw).expect("plugin.json must validate against honeyamp 46df90b6");
+    let manifest = Manifest::parse(raw).expect("plugin.json must validate against honeyamp dev 65d95af0");
     assert_eq!(manifest.id, "dejid9.vk-music");
-    assert_eq!(manifest.version.to_string(), "0.6.3");
+    assert_eq!(manifest.version.to_string(), "0.7.0");
     assert!(
         manifest
             .description
@@ -21,6 +21,9 @@ fn manifest_validates_against_honeyamp_050() {
     assert_eq!(manifest.runtime, honeyamp_plugins::manifest::Runtime::Wasm);
     assert!(manifest.account.is_none());
     assert_eq!(manifest.provides["honeyamp.playback"].to_string(), "1.2.0");
+    assert_eq!(manifest.provides["honeyamp.radio"].to_string(), "1.1.0");
+    assert_eq!(manifest.provides["honeyamp.offline"].to_string(), "1.0.0");
+    assert!(manifest.provides_offline());
     assert!(manifest.permissions.contains(&honeyamp_plugins::Permission::WebRequest("login.vk.ru".into())));
     assert!(manifest.permissions.contains(&honeyamp_plugins::Permission::WebRequest("web.api.vk.ru".into())));
     assert!(manifest.permissions.contains(&honeyamp_plugins::Permission::Network("sun9-51.vkuserphoto.ru".into())));
@@ -1722,4 +1725,236 @@ fn cold_home_and_friend_picks_match_liked_hearts_across_artist_and_subtitle_vari
     // 3. Even if cold cache failed (`None`), owned tracks in "Моя музыка" stay liked.
     let (fallback_sections, _) = parse_catalog_sections(&friend_catalog, false, caps, allow, 334765553, None, PlaybackMode::Sequential);
     assert_eq!(fallback_sections[0].items[0]["liked"], true);
+}
+
+#[test]
+fn offline_access_grants_revokes_and_preserves_on_transient_errors() {
+    use honeyamp_plugin_sdk::offline::Access;
+
+    // 1. Routing `honeyamp.offline.access` checks settings first.
+    let req = interface_call(&json!({"interface": "honeyamp.offline", "method": "access", "params": {}}))
+        .expect("route offline access");
+    assert_eq!(req["$call"]["state"]["source_op"], "offline_access");
+
+    // 2. Signed-out status returns explicit denial instead of an error.
+    let deny = after_status(
+        &json!({"source_op": "offline_access"}),
+        &json!({"result": {"signed_in": false, "keys": []}}),
+        Lang::Ru,
+    )
+    .expect("unsigned offline access denies cleanly");
+    let parsed_deny = Access::parse(deny.clone()).expect("signed-out reply parses");
+    assert_eq!(parsed_deny.account, "signed-out");
+    assert!(!parsed_deny.cache && !parsed_deny.pin && !parsed_deny.retain_on_logout);
+    assert_eq!(parsed_deny.expires, 0);
+
+    // 3. Request issues one `execute` call combining `users.get` and `utils.getServerTime`.
+    let call = offline::request(&json!({}), json!(["remixsid"]), Lang::Ru).expect("offline request");
+    assert_eq!(call["$call"]["params"]["method"], "POST");
+    assert!(call["$call"]["params"]["path"].as_str().unwrap_or_default().contains("/method/execute?"));
+
+    // 4. Valid response grants cache + pin without retain_on_logout for 7 days past server time.
+    let now = 1_798_647_000u64;
+    let body = json!({"response": {"u": [{"id": 334765553}], "t": now}}).to_string();
+    let ok_reply = offline::resume(
+        &json!({"source_op": "offline_access", "cookie_keys": ["remixsid"], "refreshed": false}),
+        &json!({"result": {"status": 200, "text": body}}),
+        Lang::Ru,
+    )
+    .expect("grant reply");
+    let parsed = Access::parse(ok_reply).expect("grant parses");
+    assert_eq!(parsed.account, "334765553");
+    assert_eq!(parsed.expires, now + 7 * 24 * 3600);
+    assert!(parsed.cache && parsed.pin && !parsed.retain_on_logout);
+
+    // 5. AuthExpired triggers one refresh, then revokes if still expired.
+    let auth_body = json!({"error": {"error_code": 5, "error_msg": "Auth failed"}}).to_string();
+    let retry = offline::resume(
+        &json!({
+            "source_op": "offline_access",
+            "op": "offline_access_done",
+            "cookie_keys": ["remixsid"],
+            "replay": {"method": "execute", "params": {"code": "return 1;"}},
+            "refreshed": false
+        }),
+        &json!({"result": {"status": 200, "text": auth_body}}),
+        Lang::Ru,
+    )
+    .expect("refresh on first AuthExpired");
+    assert_eq!(retry["$call"]["method"], "secrets.remove");
+    assert!(offline::is_offline_state(&retry["$call"]["state"]));
+
+    let revoked = offline::resume(
+        &json!({"source_op": "offline_access", "cookie_keys": ["remixsid"], "refreshed": true}),
+        &json!({"result": {"status": 200, "text": auth_body}}),
+        Lang::Ru,
+    )
+    .expect("revoke after failed refresh");
+    assert_eq!(Access::parse(revoked).unwrap().expires, 0);
+
+    // 6. Transient HTTP 503 returns Err so honeyamp keeps any previous grant until expiry.
+    let err = offline::resume(
+        &json!({"source_op": "offline_access", "cookie_keys": ["remixsid"], "refreshed": false}),
+        &json!({"result": {"status": 503, "text": ""}}),
+        Lang::Ru,
+    );
+    assert!(err.is_err());
+
+    // 7. Reject unknown params.
+    assert!(offline::request(&json!({"extra": 1}), json!(["remixsid"]), Lang::Ru).is_err());
+}
+
+#[test]
+fn describe_gates_track_radio_and_search_actions_on_host_flags() {
+    let old = describe(&json!({"locale": "ru", "links": true}), &json!({"start": "home"}));
+    assert!(old.get("track_radio").is_none());
+    assert!(old.get("search_actions").is_none());
+
+    let dev = describe(
+        &json!({"locale": "ru", "links": true, "track_radio": true, "search_actions": true}),
+        &json!({"start": "home"}),
+    );
+    assert_eq!(dev["track_radio"], true);
+    assert_eq!(
+        dev["search_actions"],
+        json!([{"kind": "artist", "primary": "open", "secondary": "play"}])
+    );
+
+    let ext = describe(
+        &json!({"locale": "ru", "track_radio": true, "external_service": true, "search_actions": true}),
+        &json!({"start": "home"}),
+    );
+    assert!(ext.get("track_radio").is_none());
+}
+
+#[test]
+fn page_components_apply_to_home_explore_and_artist_with_sdk_validation() {
+    let caps_on = Caps::from_params(&json!({"locale": "ru", "links": true, "subject": true, "components": true}));
+    let caps_off = Caps::from_params(&json!({"locale": "ru", "links": true, "subject": true}));
+
+    let pl = json!({"kind": "playlist", "id": "pl:1:2", "title": "My List", "open": true});
+    let tr = json!({"kind": "track", "id": "track:1:10", "title": "Song", "play": true});
+
+    let home_off = build_home_page(caps_off, vec![pl.clone()], vec![], vec![tr.clone()]);
+    assert!(home_off.get("components").is_none());
+
+    let home_on = build_home_page(caps_on, vec![pl], vec![], vec![tr.clone()]);
+    let comps = home_on["components"].as_array().expect("home components present");
+    assert_eq!(comps[0]["type"], "rows");
+    assert_eq!(comps[0]["id"], "home-s0");
+    assert_eq!(comps[0]["style"]["size"], "large");
+    assert_eq!(comps[1]["type"], "grid");
+    assert_eq!(comps[1]["columns"], 6);
+
+    let parsed: honeyamp_plugin_sdk::page::Composition =
+        serde_json::from_value(home_on["components"].clone()).expect("composition parses");
+    assert!(parsed.section(0).is_some());
+
+    let explore_on = build_explore_fallback(caps_on, vec![tr]);
+    assert!(explore_on["components"].is_array());
+
+    // Artist profile with heading + tracks + albums.
+    let artist_state = json!({
+        "uid": 1,
+        "artist_id": "12345",
+        "caps": caps_json(caps_on),
+        "sequential": true,
+        "artist_data": {"id": "12345", "name": "Test Artist"},
+        "tracks_data": {"items": [{"owner_id": 1, "id": 10, "artist": "Test Artist", "title": "Song", "duration": 180, "is_licensed": true}]}
+    });
+    let artist_reply = resume_artist_top_albums(
+        &artist_state,
+        &json!({"result": {"status": 200, "text": json!({"response": {"items": [{"owner_id": -1, "id": 5, "title": "Album", "count": 3, "is_following": false}]}}).to_string()}}),
+        Lang::Ru,
+    )
+    .expect("artist reply");
+    let artist_comps = artist_reply["components"].as_array().expect("artist components");
+    assert_eq!(artist_comps[0]["type"], "heading");
+    assert_eq!(artist_comps[0]["id"], "artist-head");
+    assert_eq!(artist_comps[1]["type"], "rows");
+    assert_eq!(artist_comps[2]["type"], "grid");
+    assert_eq!(artist_comps[2]["columns"], 5);
+
+    // Empty artist still emits valid Heading + Notice(empty).
+    let empty_state = json!({
+        "uid": 1,
+        "artist_id": "12345",
+        "caps": caps_json(caps_on),
+        "sequential": true,
+        "artist_data": {"id": "12345", "name": "Empty Artist"},
+        "tracks_data": {"items": []}
+    });
+    let empty_reply = resume_artist_top_albums(
+        &empty_state,
+        &json!({"result": {"status": 200, "text": json!({"response": {"items": []}}).to_string()}}),
+        Lang::Ru,
+    )
+    .expect("empty artist reply");
+    let empty_comps = empty_reply["components"].as_array().expect("empty artist components");
+    assert_eq!(empty_comps[0]["type"], "heading");
+    assert_eq!(empty_comps[1]["type"], "notice");
+    assert_eq!(empty_comps[1]["state"], "empty");
+}
+
+#[test]
+fn radio_start_skips_seed_retries_once_and_sets_seed_cursor() {
+    let caps = Caps::from_params(&json!({"locale": "ru", "stream_details": true}));
+    let req = start_radio_track(
+        &json!({"track_id": "track:100:1.s", "skip_seed": true, "locale": "ru", "stream_details": true}),
+        PlaybackMode::Sequential,
+        json!(["remixsid"]),
+    )
+    .expect("start radio track");
+    assert_eq!(req["$call"]["state"]["op"], "radio_start_done");
+    assert_eq!(req["$call"]["state"]["seed_pair"], "100_1");
+    assert_eq!(req["$call"]["state"]["skip_seed"], true);
+
+    let seed_row = json!({"owner_id": 100, "id": 1, "artist": "A", "title": "Seed", "duration": 180, "is_licensed": true, "url": "https://cs1-1v4.vkuseraudio.ru/a.mp3"});
+    let next_row = json!({"owner_id": 200, "id": 2, "artist": "B", "title": "Next", "duration": 200, "is_licensed": true, "url": "https://cs1-1v4.vkuseraudio.ru/b.mp3"});
+    let st = json!({
+        "seed_owner": 100, "seed_id": 1, "seed_pair": "100_1", "skip_seed": true,
+        "offset": 0, "page_attempt": 0, "caps": caps_json(caps), "sequential": true, "cookie_keys": ["remixsid"]
+    });
+    let reply = resume_radio_start(
+        &st,
+        &json!({"result": {"status": 200, "text": json!({"response": {"items": [seed_row, next_row]}}).to_string()}}),
+        Lang::Ru,
+    )
+    .expect("radio start reply");
+    assert_eq!(reply["items"].as_array().unwrap().len(), 1);
+    assert_eq!(reply["items"][0]["id"], "track:200:2");
+    assert_eq!(reply["next_cursor"], "seed:100_1:2");
+
+    // `skip_seed: false` keeps the seed track first.
+    let mut st_keep = st.clone();
+    st_keep["skip_seed"] = json!(false);
+    let reply_keep = resume_radio_start(
+        &st_keep,
+        &json!({"result": {"status": 200, "text": json!({"response": {"items": [seed_row, next_row]}}).to_string()}}),
+        Lang::Ru,
+    )
+    .expect("radio start keep seed");
+    assert_eq!(reply_keep["items"][0]["id"], "track:100:1");
+    assert_eq!(reply_keep["next_cursor"], "seed:100_1:1");
+
+    // All 18 rows matching seed triggers exactly one follow-up fetch at offset 18.
+    let all_seed: Vec<Value> = vec![seed_row; RADIO_FETCH_COUNT as usize];
+    let follow_up = resume_radio_start(
+        &st,
+        &json!({"result": {"status": 200, "text": json!({"response": {"items": all_seed}}).to_string()}}),
+        Lang::Ru,
+    )
+    .expect("retry page");
+    assert_eq!(follow_up["$call"]["state"]["page_attempt"], 1);
+    assert_eq!(follow_up["$call"]["state"]["offset"], RADIO_FETCH_COUNT);
+
+    // Exhausted retry returns Err leaving the previous queue intact.
+    let mut st_retry = st;
+    st_retry["page_attempt"] = json!(1);
+    let exhausted = resume_radio_start(
+        &st_retry,
+        &json!({"result": {"status": 200, "text": json!({"response": {"items": all_seed}}).to_string()}}),
+        Lang::Ru,
+    );
+    assert!(exhausted.is_err());
 }

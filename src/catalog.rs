@@ -8,6 +8,7 @@ use crate::mapping::{
     parse_link_or_id, playlist_item, valid_artist_id, valid_catalog_id,
 };
 use crate::{MyLibrary, PlaybackMode, membership, track_item_mode};
+use honeyamp_plugin_sdk::page::{Component, Composition, ItemRef, Motion, Size, State, Style};
 use honeyamp_plugin_sdk::source::{Layout, Page};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1233,11 +1234,94 @@ fn fold_overflow_sections(mut sections: Vec<ParsedSection>, caps: Caps, max_sec:
     sections
 }
 
+pub fn apply_page_components(reply: &mut Value, caps: Caps, page_tag: &str, style_heading: bool) {
+    if !caps.components {
+        return;
+    }
+    let Some(items) = reply["items"].as_array() else {
+        return;
+    };
+    let mut components = Vec::new();
+    if style_heading && reply["heading"].is_object() {
+        components.push(Component::Heading {
+            id: format!("{page_tag}-head"),
+            style: Style { accent: None, size: Size::Large, motion: Motion::Fade },
+        });
+    }
+    if items.is_empty() {
+        components.push(Component::Notice {
+            id: format!("{page_tag}-empty"),
+            state: State::Empty,
+            text: caps.lang.text("Здесь пока пусто.", "Nothing here yet.").to_owned(),
+        });
+    } else {
+        let Some(sections) = reply["sections"].as_array() else {
+            return;
+        };
+        if sections.is_empty() || sections.len() > MAX_PAGE_SECTIONS {
+            return;
+        }
+        for (idx, sec) in sections.iter().enumerate() {
+            let Some(start) = sec["start"].as_u64().and_then(|n| usize::try_from(n).ok()) else {
+                return;
+            };
+            let end = sections
+                .get(idx + 1)
+                .and_then(|s| s["start"].as_u64())
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(items.len());
+            if start >= end || end > items.len() {
+                return;
+            }
+            let mut refs = Vec::with_capacity(end - start);
+            for item in &items[start..end] {
+                let Ok(r) = ItemRef::from_item(item) else {
+                    return;
+                };
+                refs.push(r);
+            }
+            let id = format!("{page_tag}-s{idx}");
+            match sec["layout"].as_str() {
+                Some("grid") => {
+                    let cols = if page_tag == "artist" { 5 } else { 6 };
+                    components.push(Component::Grid {
+                        id,
+                        items: refs,
+                        columns: Some(cols),
+                        style: Style { accent: None, size: Size::Regular, motion: Motion::Fade },
+                    });
+                }
+                Some("rows") => {
+                    let style = if page_tag == "home" && idx == 0 {
+                        Style { accent: Some([214, 70, 175]), size: Size::Large, motion: Motion::Fade }
+                    } else {
+                        Style { accent: None, size: Size::Compact, motion: Motion::Fade }
+                    };
+                    components.push(Component::Rows { id, items: refs, style });
+                }
+                _ => return,
+            }
+        }
+    }
+    let _ = Composition(components).apply(&json!({"components": true}), reply);
+}
+
+#[cfg(test)]
 pub fn assemble_page(
     sections: Vec<ParsedSection>,
     caps: Caps,
     max_sections: usize,
     max_items: usize,
+) -> Value {
+    assemble_page_tagged(sections, caps, max_sections, max_items, "page")
+}
+
+pub fn assemble_page_tagged(
+    sections: Vec<ParsedSection>,
+    caps: Caps,
+    max_sections: usize,
+    max_items: usize,
+    page_tag: &str,
 ) -> Value {
     let mut p = Page::default();
     let max_sec = max_sections.min(MAX_PAGE_SECTIONS);
@@ -1276,6 +1360,7 @@ pub fn assemble_page(
     }
 
     let mut reply = p.finish(None);
+    apply_page_components(&mut reply, caps, page_tag, false);
     if caps.action_labels {
         reply["action_labels"] = action_labels(caps.lang);
     }
@@ -1318,5 +1403,5 @@ pub fn build_explore_fallback(caps: Caps, recs: Vec<Value>) -> Value {
             link: Some("recs:all".to_owned()),
         });
     }
-    assemble_page(sections, caps, MAX_PAGE_SECTIONS, MAX_PAGE_ITEMS)
+    assemble_page_tagged(sections, caps, MAX_PAGE_SECTIONS, MAX_PAGE_ITEMS, "explore")
 }

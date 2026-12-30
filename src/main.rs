@@ -2,6 +2,7 @@ mod catalog;
 mod covers;
 mod locale;
 mod mapping;
+mod offline;
 mod vk;
 
 use covers::{
@@ -10,11 +11,12 @@ use covers::{
     pick_vk_album_cover, search_query,
 };
 use catalog::{
-    MAX_PAGE_ITEMS, MAX_PAGE_SECTIONS, ParsedSection, assemble_page, build_artist_mix_tiles, build_explore_fallback,
-    build_genre_tiles, build_mood_tiles, find_explore_section_id, parse_block_items_page, parse_catalog_sections,
-    vk_mix_hero,
+    MAX_PAGE_ITEMS, MAX_PAGE_SECTIONS, ParsedSection, apply_page_components, assemble_page_tagged,
+    build_artist_mix_tiles, build_explore_fallback, build_genre_tiles, build_mood_tiles, find_explore_section_id,
+    parse_block_items_page, parse_catalog_sections, vk_mix_hero,
 };
-use honeyamp_plugin_sdk::source::{Layout, Navigation, Page};
+use honeyamp_plugin_sdk::search_actions::{Action as SearchAction, Kind as SearchKind, Overrides, Rule as SearchRule};
+use honeyamp_plugin_sdk::source::{Layout, Navigation, Page, track_radio};
 use honeyamp_plugin_sdk::{Request, Value, export};
 use locale::Lang;
 use mapping::{
@@ -266,7 +268,9 @@ fn interface_call(v: &Value) -> Reply {
         ("honeyamp.music-source", "playlist_edit") => "playlist_edit",
         ("honeyamp.playback", "resolve") => "resolve",
         ("honeyamp.playback", "metadata") => "metadata",
+        ("honeyamp.radio", "start") => "radio_start",
         ("honeyamp.radio", "next") => "radio",
+        ("honeyamp.offline", "access") => "offline_access",
         _ => return Err("Unknown interface or method.".into()),
     };
     Ok(json!({
@@ -441,7 +445,13 @@ fn resume(v: &Value) -> Reply {
     if let Some(err) = v.get("error").filter(|e| e.is_object())
         && matches!(op, "after_status" | "after_remove_access" | "after_set_access")
     {
-        return Err(VkError::from_host_error(err).message(lang));
+        let vk_err = VkError::from_host_error(err);
+        if offline::is_offline_state(state)
+            && matches!(vk_err, VkError::NotSignedIn | VkError::AuthExpired | VkError::AccessDenied)
+        {
+            return Ok(offline::signed_out());
+        }
+        return Err(vk_err.message(lang));
     }
 
     match op {
@@ -502,7 +512,23 @@ fn resume(v: &Value) -> Reply {
             Ok(exchange_token_call(&cookies, ex_state))
         }
         "after_exchange" => {
-            let (token, uid) = unwrap_exchange_reply(v).map_err(|e| e.message(lang))?;
+            let (token, uid) = match unwrap_exchange_reply(v) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    if offline::is_offline_state(state)
+                        && matches!(
+                            e,
+                            VkError::NotSignedIn
+                                | VkError::AuthExpired
+                                | VkError::AccessDenied
+                                | VkError::NetworkStatus(401 | 403 | 404 | 410)
+                        )
+                    {
+                        return Ok(offline::signed_out());
+                    }
+                    return Err(e.message(lang));
+                }
+            };
             let mut next = state["next"].clone();
             if let Some(u) = uid {
                 next["uid"] = json!(u);
@@ -786,11 +812,13 @@ fn resume(v: &Value) -> Reply {
         "resolve_done" => resume_resolve(state, v, lang),
         "resolve_probed" => resume_resolve_probed(state, v, lang),
         "radio_done" => resume_radio(state, v, lang),
+        "radio_start_done" => resume_radio_start(state, v, lang),
         "radio_mix_done" => resume_radio_mix(state, v, lang),
         "radio_mix_fallback" => resume_radio_mix_fallback(state, v, lang),
         "radio_fallback_nouid" => resume_radio_nouid(state, v, lang),
         "radio_fallback_mine" => resume_radio_mine(state, v, lang),
         "radio_fallback_seed" => resume_radio_seed(state, v, lang),
+        "offline_access_done" => offline::resume(state, v, lang),
         "after_cat_diag_reply" => Ok(state["reply"].clone()),
         "after_cat_diag_home_fallback" => start_home_classic_fallback(state, lang),
         "after_cat_diag_explore_fallback" => start_explore_classic_fallback(state, lang),
@@ -822,6 +850,9 @@ fn after_settings(source_op: &Value, params: &Value, settings: &Value) -> Reply 
 fn after_status(state: &Value, v: &Value, lang: Lang) -> Reply {
     let result = &v["result"];
     if result["signed_in"] != true {
+        if offline::is_offline_state(state) {
+            return Ok(offline::signed_out());
+        }
         return Err(VkError::NotSignedIn.message(lang));
     }
     let keys = &result["keys"];
@@ -833,6 +864,9 @@ fn after_status(state: &Value, v: &Value, lang: Lang) -> Reply {
         return after_auth_ready(&next, lang);
     }
     if cookie_keys.is_empty() {
+        if offline::is_offline_state(state) {
+            return Ok(offline::signed_out());
+        }
         return Err(VkError::NotSignedIn.message(lang));
     }
     let ex_state = json!({
@@ -865,6 +899,8 @@ fn after_auth_ready(state: &Value, lang: Lang) -> Reply {
             CoverLookupMode::from_state(&state["cover_lookup"]),
         ),
         "radio" => start_radio(&state["params"], playback_mode(state), cookie_keys),
+        "radio_start" => start_radio_track(&state["params"], playback_mode(state), cookie_keys),
+        "offline_access" => offline::request(&state["params"], cookie_keys, lang),
         "browse" | "detail" | "search" | "playlist_choices" | "playlist_edit" => {
             if let Some(uid) = state["uid"].as_i64().filter(|n| *n > 0) {
                 let mut next = state.clone();
@@ -1171,6 +1207,13 @@ pub fn describe(params: &Value, settings: &Value) -> Value {
     if caps.playlist_add_for_recent {
         descriptor["playlist_add_for_recent"] = json!(true);
     }
+    track_radio(params, &mut descriptor);
+    let search_rules = Overrides(vec![SearchRule {
+        kind: SearchKind::Artist,
+        primary: Some(SearchAction::Open),
+        secondary: Some(SearchAction::Play),
+    }]);
+    let _ = search_rules.apply(params, &mut descriptor);
     descriptor
 }
 
@@ -1237,7 +1280,7 @@ pub fn build_home_fallback_page(
             link: Some("tab:library-tracks".to_owned()),
         });
     }
-    assemble_page(sections, caps, MAX_PAGE_SECTIONS, MAX_PAGE_ITEMS)
+    assemble_page_tagged(sections, caps, MAX_PAGE_SECTIONS, MAX_PAGE_ITEMS, "home")
 }
 
 fn save_cat_diag_then(diag: String, next_op: &str, mut state: Value, lang: Lang) -> Reply {
@@ -1460,7 +1503,7 @@ fn resume_home_catalog(state: &Value, v: &Value, lang: Lang) -> Reply {
         });
         return call_vk_with_retry(spec, "home_catalog_playlists", next, lang);
     }
-    let reply = assemble_page(sections, caps, MAX_PAGE_SECTIONS, MAX_PAGE_ITEMS);
+    let reply = assemble_page_tagged(sections, caps, MAX_PAGE_SECTIONS, MAX_PAGE_ITEMS, "home");
     if let Some(sec_id) = explore_sec {
         return Ok(json!({
             "$call": {
@@ -1500,7 +1543,7 @@ fn resume_home_catalog_playlists(state: &Value, v: &Value, lang: Lang) -> Reply 
         let insert_at = usize::from(!sections.is_empty());
         sections.insert(insert_at, my_pl);
     }
-    let reply = assemble_page(sections, caps, MAX_PAGE_SECTIONS, MAX_PAGE_ITEMS);
+    let reply = assemble_page_tagged(sections, caps, MAX_PAGE_SECTIONS, MAX_PAGE_ITEMS, "home");
     if let Some(sec_id) = state["explore_sec"].as_str() {
         return Ok(json!({
             "$call": {
@@ -1611,7 +1654,7 @@ fn resume_explore_catalog(state: &Value, v: &Value, lang: Lang) -> Reply {
             link: Some("list:moods".to_owned()),
         });
     }
-    let reply = assemble_page(sections, caps, MAX_PAGE_SECTIONS, MAX_PAGE_ITEMS);
+    let reply = assemble_page_tagged(sections, caps, MAX_PAGE_SECTIONS, MAX_PAGE_ITEMS, "explore");
     if let Some(sec_id) = state["discovered_explore_sec"].as_str().filter(|s| valid_catalog_id(s)) {
         return Ok(json!({
             "$call": {
@@ -1783,7 +1826,9 @@ fn caps_json(caps: Caps) -> Value {
         "roles": caps.roles,
         "playlist_edits": caps.playlist_edits,
         "playlist_add_for_queue_ids": caps.playlist_add_for_queue_ids,
-        "playlist_add_for_recent": caps.playlist_add_for_recent
+        "playlist_add_for_recent": caps.playlist_add_for_recent,
+        "components": caps.components,
+        "track_radio": caps.track_radio
     })
 }
 
@@ -2725,6 +2770,9 @@ fn resume_artist_top_albums(state: &Value, v: &Value, _lang: Lang) -> Reply {
         p.section(label, Layout::Grid, albums);
     }
     let mut reply = p.finish(None);
+    if caps.components && caps.links && caps.subject {
+        apply_page_components(&mut reply, caps, "artist", true);
+    }
     if caps.action_labels {
         reply["action_labels"] = locale::action_labels(caps.lang);
     }
@@ -2784,6 +2832,9 @@ fn resume_track_similar(state: &Value, v: &Value, _lang: Lang) -> Reply {
         }
     }
     let mut reply = p.finish(None);
+    if caps.components && caps.links && caps.subject {
+        apply_page_components(&mut reply, caps, "artist", true);
+    }
     if caps.action_labels {
         reply["action_labels"] = locale::action_labels(caps.lang);
     }
@@ -4190,6 +4241,99 @@ fn resume_radio_mine(state: &Value, v: &Value, lang: Lang) -> Reply {
     );
     let next = json!({"orig": orig, "seed_pair": seed_pair, "cookie_keys": orig["cookie_keys"]});
     call_vk_with_retry(spec, "radio_fallback_seed", next, lang)
+}
+
+fn start_radio_track(params: &Value, mode: PlaybackMode, cookie_keys: Value) -> Reply {
+    let caps = Caps::from_params(params);
+    let raw_id = params["track_id"].as_str().ok_or("Missing track ID.")?;
+    let (tid, _) = VkTrackId::parse_item_id_with_mode(raw_id)
+        .or_else(|| VkTrackId::parse_vk_pair(raw_id).map(|t| (t, None)))
+        .ok_or("Invalid track ID.")?;
+    let pair = format!("{}_{}", tid.owner_id, tid.id);
+    let skip_seed = params["skip_seed"] == true;
+    let st = json!({
+        "seed_owner": tid.owner_id,
+        "seed_id": tid.id,
+        "seed_pair": pair,
+        "skip_seed": skip_seed,
+        "offset": 0,
+        "page_attempt": 0,
+        "caps": caps_json(caps),
+        "sequential": mode.to_state_value(),
+        "cookie_keys": cookie_keys
+    });
+    let vk_params = vec![
+        ("target_audio".into(), pair),
+        ("offset".into(), "0".into()),
+        ("count".into(), RADIO_FETCH_COUNT.to_string()),
+    ];
+    call_vk_with_retry(api_spec("audio.getRecommendations", vk_params), "radio_start_done", st, caps.lang)
+}
+
+fn resume_radio_start(state: &Value, v: &Value, lang: Lang) -> Reply {
+    let resp = match unwrap_http_reply(v) {
+        Ok(r) => r,
+        Err(e) => return maybe_refresh(e, state, lang),
+    };
+    let caps = Caps::from_params(&state["caps"]);
+    let allow = HostAllowlist::global();
+    let mode = playback_mode(state);
+    let rows = vk_rows(&resp);
+    let skip_seed = state["skip_seed"] == true;
+    let seed_owner = state["seed_owner"].as_i64().unwrap_or(0);
+    let seed_id = state["seed_id"].as_u64().unwrap_or(0);
+    let offset = state["offset"].as_u64().unwrap_or(0) as u32;
+    let page_attempt = state["page_attempt"].as_u64().unwrap_or(0) as u32;
+    let seed_pair = state["seed_pair"].as_str().unwrap_or_default();
+
+    let leading_skipped = if skip_seed {
+        rows.iter()
+            .take_while(|row| {
+                row["owner_id"].as_i64() == Some(seed_owner) && row["id"].as_u64() == Some(seed_id)
+            })
+            .count()
+    } else {
+        0
+    };
+    let (items, consumed) = collect_radio_items_mode(
+        &rows[leading_skipped..],
+        caps,
+        allow,
+        mode,
+        1,
+        mode == PlaybackMode::Auto,
+    );
+    if items.is_empty() {
+        if skip_seed && page_attempt == 0 && rows.len() >= RADIO_FETCH_COUNT as usize {
+            let next_offset = offset.saturating_add(rows.len() as u32);
+            let mut next = state.clone();
+            next["offset"] = json!(next_offset);
+            next["page_attempt"] = json!(1);
+            let vk_params = vec![
+                ("target_audio".into(), seed_pair.to_owned()),
+                ("offset".into(), next_offset.to_string()),
+                ("count".into(), RADIO_FETCH_COUNT.to_string()),
+            ];
+            return call_vk_with_retry(api_spec("audio.getRecommendations", vk_params), "radio_start_done", next, lang);
+        }
+        return Err(lang
+            .text(
+                "Не удалось подобрать рекомендации для этого трека.",
+                "No recommendations found for this track.",
+            )
+            .into());
+    }
+    let consumed_total = offset.saturating_add(leading_skipped as u32).saturating_add(consumed);
+    let remaining_in_batch = (leading_skipped + consumed as usize) < rows.len();
+    let has_more = (remaining_in_batch || rows.len() >= RADIO_FETCH_COUNT as usize) && consumed_total < 1000;
+    let mut reply = json!({
+        "items": items,
+        "next_cursor": has_more.then(|| format!("seed:{seed_pair}:{consumed_total}"))
+    });
+    if !caps.stream_details {
+        strip_stream_details(&mut reply);
+    }
+    Ok(reply)
 }
 
 fn resume_radio_seed(state: &Value, v: &Value, lang: Lang) -> Reply {
