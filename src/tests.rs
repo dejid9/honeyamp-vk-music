@@ -1821,11 +1821,9 @@ fn describe_gates_track_radio_and_search_actions_on_host_flags() {
         json!([{"kind": "artist", "primary": "open", "secondary": "play"}])
     );
 
-    let ext = describe(
-        &json!({"locale": "ru", "track_radio": true, "external_service": true, "search_actions": true}),
-        &json!({"start": "home"}),
-    );
-    assert!(ext.get("track_radio").is_none());
+    let mut ext_desc = json!({"name": "VK Music", "search": true, "external_service": "desk"});
+    track_radio(&json!({"track_radio": true}), &mut ext_desc);
+    assert!(ext_desc.get("track_radio").is_none());
 }
 
 #[test]
@@ -1912,19 +1910,30 @@ fn radio_start_skips_seed_retries_once_and_sets_seed_cursor() {
 
     let seed_row = json!({"owner_id": 100, "id": 1, "artist": "A", "title": "Seed", "duration": 180, "is_licensed": true, "url": "https://cs1-1v4.vkuseraudio.ru/a.mp3"});
     let next_row = json!({"owner_id": 200, "id": 2, "artist": "B", "title": "Next", "duration": 200, "is_licensed": true, "url": "https://cs1-1v4.vkuseraudio.ru/b.mp3"});
+    let third_row = json!({"owner_id": 300, "id": 3, "artist": "C", "title": "Third", "duration": 210, "is_licensed": true, "url": "https://cs1-1v4.vkuseraudio.ru/c.mp3"});
     let st = json!({
         "seed_owner": 100, "seed_id": 1, "seed_pair": "100_1", "skip_seed": true,
         "offset": 0, "page_attempt": 0, "caps": caps_json(caps), "sequential": true, "cookie_keys": ["remixsid"]
     });
     let reply = resume_radio_start(
         &st,
-        &json!({"result": {"status": 200, "text": json!({"response": {"items": [seed_row, next_row]}}).to_string()}}),
+        &json!({"result": {"status": 200, "text": json!({"response": {"items": [seed_row, next_row, third_row]}}).to_string()}}),
         Lang::Ru,
     )
     .expect("radio start reply");
     assert_eq!(reply["items"].as_array().unwrap().len(), 1);
     assert_eq!(reply["items"][0]["id"], "track:200:2");
     assert_eq!(reply["next_cursor"], "seed:100_1:2");
+
+    // Exhausted short batch sets `next_cursor` to null.
+    let reply_end = resume_radio_start(
+        &st,
+        &json!({"result": {"status": 200, "text": json!({"response": {"items": [seed_row, next_row]}}).to_string()}}),
+        Lang::Ru,
+    )
+    .expect("radio start end reply");
+    assert_eq!(reply_end["items"][0]["id"], "track:200:2");
+    assert!(reply_end["next_cursor"].is_null());
 
     // `skip_seed: false` keeps the seed track first.
     let mut st_keep = st.clone();
