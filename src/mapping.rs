@@ -888,6 +888,7 @@ pub fn track_norm_fp_u64(artist: &str, title: &str, duration: u64) -> Option<(u6
     Some((h, a_len >= 3 && t_len >= 3))
 }
 
+#[cfg(test)]
 pub fn track_fingerprint(track: &Value) -> Option<String> {
     let title = track_title(track);
     let artist = artist_names(track);
