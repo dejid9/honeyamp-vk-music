@@ -1,4 +1,5 @@
 use super::*;
+use crate::catalog::assemble_page;
 use crate::mapping::{
     LinkTarget, VkPlaylistId, VkTrackId, artist_names, extract_artwork, is_placeholder_artwork, normalize_audio_url,
     parse_link_or_id, playlist_item, resolve_audio_url, track_fingerprint, track_item,
