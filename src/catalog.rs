@@ -342,13 +342,25 @@ fn classify_summary(summary: &mut CatalogSummary, title_lc: &str, data_type: &st
     }
 }
 
+fn audio_membership(raw: &Value, uid: i64, my_lib: Option<&MyLibrary>, is_my_music: bool) -> Option<bool> {
+    if let Some(lib) = my_lib {
+        return Some(lib.contains_track(raw));
+    }
+    if is_my_music && uid > 0 && raw["owner_id"].as_i64() == Some(uid) {
+        return Some(true);
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn parse_audio_block(
     block: &Value,
     entities: &Entities<'_>,
     caps: Caps,
     allow: &HostAllowlist,
+    uid: i64,
     my_lib: Option<&MyLibrary>,
+    is_my_music: bool,
     mode: PlaybackMode,
     limit: usize,
 ) -> Vec<Value> {
@@ -361,7 +373,15 @@ fn parse_audio_block(
             }
             if let Some(key) = resolve_audio_id_key(entry)
                 && let Some(raw) = entities.audios.get(&key)
-                && let Some(item) = track_item_mode(raw, caps, allow, membership(raw, my_lib), None, None, mode)
+                && let Some(item) = track_item_mode(
+                    raw,
+                    caps,
+                    allow,
+                    audio_membership(raw, uid, my_lib, is_my_music),
+                    None,
+                    None,
+                    mode,
+                )
             {
                 out.push(item);
             }
@@ -373,7 +393,15 @@ fn parse_audio_block(
             if out.len() >= limit {
                 break;
             }
-            if let Some(item) = track_item_mode(raw, caps, allow, membership(raw, my_lib), None, None, mode) {
+            if let Some(item) = track_item_mode(
+                raw,
+                caps,
+                allow,
+                audio_membership(raw, uid, my_lib, is_my_music),
+                None,
+                None,
+                mode,
+            ) {
                 out.push(item);
             }
         }
@@ -462,7 +490,7 @@ fn parse_friend_block(
             playlist_items.push(item);
             continue;
         }
-        if let Some(arr) = card["audios"].as_array() {
+        if let Some(arr) = card["audios"].as_array().or_else(|| card["audios_ids"].as_array()) {
             let mut per_friend = 0usize;
             for entry in arr {
                 if track_items.len() >= limit || per_friend >= 2 {
@@ -952,10 +980,15 @@ pub fn parse_catalog_sections(
         };
         let title_lc = title.to_lowercase();
         let is_artist_mix = title_lc.contains("микс по артист") || title_lc.contains("artist mix");
+        let is_my_music = title_lc.contains("мои треки")
+            || title_lc.contains("моя музыка")
+            || title_lc.contains("недавно добавлен")
+            || title_lc.contains("my tracks")
+            || title_lc.contains("my music");
         let (layout, items) = match dt {
             "music_audios" | "audios" => (
                 "rows".to_owned(),
-                parse_audio_block(block, &entities, caps, allow, my_lib, mode, default_limit),
+                parse_audio_block(block, &entities, caps, allow, uid, my_lib, is_my_music, mode, default_limit),
             ),
             "music_playlists" | "playlists" => (
                 "grid".to_owned(),
@@ -1037,7 +1070,13 @@ pub fn parse_block_items_page(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| clamp_title(fallback_title));
 
-    let tracks = parse_audio_block(block, &entities, caps, allow, my_lib, mode, 60);
+    let title_lc = title.to_lowercase();
+    let is_my_music = title_lc.contains("мои треки")
+        || title_lc.contains("моя музыка")
+        || title_lc.contains("недавно добавлен")
+        || title_lc.contains("my tracks")
+        || title_lc.contains("my music");
+    let tracks = parse_audio_block(block, &entities, caps, allow, uid, my_lib, is_my_music, mode, 60);
     let playlists = parse_playlist_block(block, &entities, caps, allow, uid, 60);
     let albums = parse_album_block(block, &entities, caps, allow, uid, 60);
     let mixes = parse_mix_block(block, &entities, allow, caps, false, 60);

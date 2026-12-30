@@ -682,11 +682,8 @@ pub fn is_playable_track(track: &Value) -> bool {
 
 /// Stable 64-bit FNV-1a fingerprint of `(artist, title, duration_s)` to match tracks
 /// that VK cloned under a new `(my_uid, new_id)` when added to My Music.
-pub fn track_fingerprint(track: &Value) -> Option<String> {
-    let title = track_title(track).to_lowercase();
-    let artist = artist_names(track).to_lowercase();
-    let duration = track["duration"].as_u64().filter(|n| *n > 0)?;
-    if title.is_empty() || artist.is_empty() {
+fn fnv1a_fingerprint(artist: &str, title: &str, duration: u64) -> Option<String> {
+    if title.is_empty() || artist.is_empty() || duration == 0 {
         return None;
     }
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -697,6 +694,67 @@ pub fn track_fingerprint(track: &Value) -> Option<String> {
         }
     }
     Some(format!("{hash:016x}"))
+}
+
+fn norm_fp_part(raw: &str, drop_parens: bool) -> String {
+    let mut base = String::with_capacity(raw.len());
+    let mut depth = 0usize;
+    for ch in raw.chars() {
+        match ch {
+            '(' | '[' if drop_parens => depth += 1,
+            ')' | ']' if drop_parens && depth > 0 => depth -= 1,
+            _ if depth > 0 => base.push(' '),
+            _ => base.push(ch),
+        }
+    }
+    let mut out = String::with_capacity(base.len());
+    let mut prev_space = true;
+    for ch in base.chars().flat_map(char::to_lowercase) {
+        if ch.is_alphanumeric() {
+            out.push(ch);
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    let trimmed = out.trim();
+    if let Some((idx, _)) = trimmed
+        .match_indices(' ')
+        .find(|(i, _)| {
+            let rest = &trimmed[*i + 1..];
+            rest.starts_with("feat ") || rest.starts_with("ft ") || rest.starts_with("featuring ")
+        })
+    {
+        trimmed[..idx].trim().to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+pub fn track_fingerprint(track: &Value) -> Option<String> {
+    let title = track_title(track).to_lowercase();
+    let artist = artist_names(track).to_lowercase();
+    let duration = track["duration"].as_u64().filter(|n| *n > 0)?;
+    fnv1a_fingerprint(&artist, &title, duration)
+}
+
+/// Fingerprint using raw `artist` and `title` without `main_artists`,
+/// `featured_artists`, or `subtitle` — matches VKScript `@.` projection verbatim.
+pub fn track_plain_fingerprint(track: &Value) -> Option<String> {
+    let title = clean(track["title"].as_str().unwrap_or_default()).to_lowercase();
+    let artist = clean(track["artist"].as_str().unwrap_or_default()).to_lowercase();
+    let duration = track["duration"].as_u64().filter(|n| *n > 0)?;
+    fnv1a_fingerprint(&artist, &title, duration)
+}
+
+/// Normalized fingerprint ignoring punctuation, `(feat. ...)` suffixes, and
+/// `feat.`/`ft.` tails while keeping exact track duration in seconds.
+pub fn track_norm_fingerprint(track: &Value) -> Option<String> {
+    let title = norm_fp_part(&clean(track["title"].as_str().unwrap_or_default()), true);
+    let artist = norm_fp_part(&clean(track["artist"].as_str().unwrap_or_default()), true);
+    let duration = track["duration"].as_u64().filter(|n| *n > 0)?;
+    fnv1a_fingerprint(&artist, &title, duration)
 }
 
 #[derive(Clone, Copy, Debug)]

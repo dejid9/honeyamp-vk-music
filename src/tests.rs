@@ -11,7 +11,7 @@ fn manifest_validates_against_honeyamp_050() {
     let raw = include_bytes!("../plugin.json");
     let manifest = Manifest::parse(raw).expect("plugin.json must validate against honeyamp 46df90b6");
     assert_eq!(manifest.id, "dejid9.vk-music");
-    assert_eq!(manifest.version.to_string(), "0.6.1");
+    assert_eq!(manifest.version.to_string(), "0.6.2");
     assert!(
         manifest
             .description
@@ -1609,4 +1609,97 @@ fn catalog_adds_artist_mix_owners_albums_banners_and_folds_overflow() {
     honeyamp_plugins::source::Request::Browse { tab: "explore".into(), cursor: None }
         .reply(page)
         .expect("explore page with overflow section must pass honeyamp schema validation");
+}
+
+#[test]
+fn cold_home_and_friend_picks_match_liked_hearts_across_artist_and_subtitle_variants() {
+    // 1. Cold Home browse must warm `my_tracks_v2` via `execute` instead of skipping it.
+    let home_st = json!({
+        "source_op": "browse",
+        "params": {"tab": "home"},
+        "uid": 334765553,
+        "cookie_keys": ["remixsid"],
+        "lang": "ru"
+    });
+    let warm_req = after_my_tracks_cache(&home_st, &json!({"result": {"value": null}}), Lang::Ru).unwrap();
+    assert_eq!(warm_req["$call"]["state"]["op"], "after_my_tracks_exec");
+    assert_eq!(MY_TRACKS_CACHE_KEY, "my_tracks_v2");
+    let code = warm_req["$call"]["params"]["form"]["code"].as_str().unwrap();
+    assert!(code.contains("if(r.count>1000)"));
+
+    // 2. Compact execute cache matches friend copies in "Слушайте друг друга" even when
+    // catalog adds `main_artists`, `featured_artists`, `subtitle`, or `feat.` / punctuation differences.
+    let mut lib = MyLibrary::default();
+    lib.extend_from_compact_exec(&json!({
+        "c": 2,
+        "o": [334765553, 334765553],
+        "i": [101, 102],
+        "a": ["Ironmouse", "Artist A feat. Guest"],
+        "t": ["Sour Taste", "Night Drive (Remastered 2020)"],
+        "d": [207, 195]
+    }));
+    let friend_catalog = json!({
+        "catalog": {
+            "sections": [{
+                "id": "home",
+                "blocks": [
+                    {
+                        "id": "b_my",
+                        "data_type": "music_audios",
+                        "layout": {"title": "Моя музыка"},
+                        "audios_ids": ["334765553_101"]
+                    },
+                    {
+                        "id": "b_fr",
+                        "data_type": "music_recommended_playlists",
+                        "layout": {"title": "Слушайте друг друга"},
+                        "recommended_playlists": [{
+                            "owner_id": 777,
+                            "audios": [
+                                {
+                                    "owner_id": 777,
+                                    "id": 9001,
+                                    "artist": "Ironmouse",
+                                    "main_artists": [{"name": "Ironmouse"}],
+                                    "featured_artists": [{"name": "Extra Guest"}],
+                                    "title": "Sour Taste",
+                                    "subtitle": "Single Edit",
+                                    "duration": 207,
+                                    "is_licensed": true
+                                },
+                                {
+                                    "owner_id": 777,
+                                    "id": 9002,
+                                    "artist": "Artist A",
+                                    "title": "Night Drive",
+                                    "duration": 195,
+                                    "is_licensed": true
+                                }
+                            ]
+                        }]
+                    }
+                ]
+            }]
+        },
+        "audios": [{
+            "owner_id": 334765553,
+            "id": 101,
+            "artist": "Ironmouse",
+            "title": "Sour Taste",
+            "duration": 207,
+            "is_licensed": true
+        }],
+        "profiles": [{"id": 777, "first_name": "Друг", "last_name": ""}]
+    });
+    let caps = Caps::from_params(&json!({"locale": "ru", "links": true, "item_actions": true}));
+    let allow = HostAllowlist::global();
+    let (sections, _) = parse_catalog_sections(&friend_catalog, false, caps, allow, 334765553, Some(&lib), PlaybackMode::Sequential);
+    assert_eq!(sections.len(), 2);
+    assert_eq!(sections[0].items[0]["liked"], true);
+    assert_eq!(sections[1].items[0]["liked"], true);
+    assert_eq!(sections[1].items[1]["liked"], true);
+
+    // 3. Even if cold cache failed (`None`), owned tracks in "Моя музыка" stay liked.
+    let (fallback_sections, _) = parse_catalog_sections(&friend_catalog, false, caps, allow, 334765553, None, PlaybackMode::Sequential);
+    assert_eq!(fallback_sections[0].items[0]["liked"], true);
 }

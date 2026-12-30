@@ -20,8 +20,8 @@ use locale::Lang;
 use mapping::{
     AlbumOverride, Caps, HostAllowlist, LinkTarget, VkPlaylistId, VkTrackId, artist_item, clean, is_playable_track,
     like_actions, parse_link_or_id, playlist_item, resolve_audio_url, stream_metadata, strip_stream_details,
-    track_fingerprint, track_item_inner, url_host, valid_artist_id, valid_catalog_cursor, valid_catalog_id,
-    valid_mix_id,
+    track_fingerprint, track_item_inner, track_norm_fingerprint, track_plain_fingerprint, url_host, valid_artist_id,
+    valid_catalog_cursor, valid_catalog_id, valid_mix_id,
 };
 use serde_json::json;
 use std::collections::HashSet;
@@ -38,7 +38,7 @@ const MAX_PLAYLIST_ITEMS: u32 = 100;
 const RADIO_FETCH_COUNT: u32 = 18;
 const RADIO_MAX_EMIT: usize = 20;
 const UID_CACHE_KEY: &str = "vk_uid";
-const MY_TRACKS_CACHE_KEY: &str = "my_tracks";
+const MY_TRACKS_CACHE_KEY: &str = "my_tracks_v2";
 const PL_META_CACHE_KEY: &str = "pl_meta_cache";
 const PL_META_CACHE_MAX: usize = 32;
 const RESOLVE_DIAG_KEY: &str = "last_resolve_diag";
@@ -77,14 +77,24 @@ impl MyLibrary {
         json!({"keys": keys, "fps": fps})
     }
 
+    fn insert_fingerprints(&mut self, raw: &Value) {
+        if let Some(fp) = track_fingerprint(raw) {
+            self.fps.insert(fp);
+        }
+        if let Some(fp) = track_plain_fingerprint(raw) {
+            self.fps.insert(fp);
+        }
+        if let Some(fp) = track_norm_fingerprint(raw) {
+            self.fps.insert(fp);
+        }
+    }
+
     fn extend_from_rows(&mut self, rows: &[Value]) {
         for raw in rows {
             if let (Some(o), Some(i)) = (raw["owner_id"].as_i64(), raw["id"].as_u64()) {
                 self.keys.insert((o, i));
             }
-            if let Some(fp) = track_fingerprint(raw) {
-                self.fps.insert(fp);
-            }
+            self.insert_fingerprints(raw);
         }
     }
 
@@ -97,9 +107,7 @@ impl MyLibrary {
                 && let Some(i) = raw["id"].as_u64()
             {
                 self.keys.insert((uid, i));
-                if let Some(fp) = track_fingerprint(raw) {
-                    self.fps.insert(fp);
-                }
+                self.insert_fingerprints(raw);
             }
         }
     }
@@ -123,9 +131,7 @@ impl MyLibrary {
                     (a_arr[idx].as_str(), t_arr[idx].as_str(), d_arr[idx].as_u64())
             {
                 let synth = json!({"artist": artist, "title": title, "duration": dur});
-                if let Some(fp) = track_fingerprint(&synth) {
-                    self.fps.insert(fp);
-                }
+                self.insert_fingerprints(&synth);
             }
         }
         true
@@ -138,6 +144,8 @@ impl MyLibrary {
             return true;
         }
         track_fingerprint(raw).is_some_and(|fp| self.fps.contains(&fp))
+            || track_plain_fingerprint(raw).is_some_and(|fp| self.fps.contains(&fp))
+            || track_norm_fingerprint(raw).is_some_and(|fp| self.fps.contains(&fp))
     }
 }
 
@@ -912,26 +920,15 @@ fn after_my_tracks_cache(state: &Value, v: &Value, lang: Lang) -> Reply {
         next["my_lib"] = lib.to_cache_value();
         return dispatch_after_cache(&next);
     }
-    // Avoid blowing the 8-10s browse/detail deadline on cold `my_lib` cache misses.
-    let detail_id = state["params"]["id"].as_str().unwrap_or_default();
-    let skip_cold_fetch = (state["source_op"] == "browse"
-        && matches!(state["params"]["tab"].as_str(), Some("home" | "explore")))
-        || (state["source_op"] == "detail"
-            && (detail_id.starts_with("mood:")
-                || detail_id.starts_with("artist_mix:")
-                || detail_id.starts_with("similar:")
-                || detail_id == "recs:all"));
-    if skip_cold_fetch {
-        return dispatch_after_cache(state);
-    }
-    // Cache miss: fetch up to 1000 slim tracks in ONE `execute` call using VKScript `@.` slice projection
-    // (no loops, ~55 KiB payload, zero URLs/tokens). Falls back to `audio.get(count=100)` if `execute` fails.
+    // Cache miss: fetch up to 1500 slim tracks in ONE `execute` call using VKScript `@.` slice projection
+    // (no loops, ~90 KiB payload, zero URLs/tokens) so hearts light up on the very first load of Home,
+    // Explore, Friend picks, Moods, Artist mixes, Similar, and Recs. Falls back to `audio.get(count=100)`.
     let uid = state["uid"].as_i64().unwrap_or(0);
     if uid <= 0 {
         return dispatch_after_cache(state);
     }
     let code = format!(
-        "var r=API.audio.get({{\"owner_id\":{uid},\"offset\":0,\"count\":500}});var x=r.items;var o=x@.owner_id;var i=x@.id;var a=x@.artist;var t=x@.title;var d=x@.duration;if(r.count>500){{var r2=API.audio.get({{\"owner_id\":{uid},\"offset\":500,\"count\":500}});var y=r2.items;o=o+y@.owner_id;i=i+y@.id;a=a+y@.artist;t=t+y@.title;d=d+y@.duration;}}return {{\"c\":r.count,\"o\":o,\"i\":i,\"a\":a,\"t\":t,\"d\":d}};"
+        "var r=API.audio.get({{\"owner_id\":{uid},\"offset\":0,\"count\":500}});var x=r.items;var o=x@.owner_id;var i=x@.id;var a=x@.artist;var t=x@.title;var d=x@.duration;if(r.count>500){{var r2=API.audio.get({{\"owner_id\":{uid},\"offset\":500,\"count\":500}});var y=r2.items;o=o+y@.owner_id;i=i+y@.id;a=a+y@.artist;t=t+y@.title;d=d+y@.duration;}}if(r.count>1000){{var r3=API.audio.get({{\"owner_id\":{uid},\"offset\":1000,\"count\":500}});var z=r3.items;o=o+z@.owner_id;i=i+z@.id;a=a+z@.artist;t=t+z@.title;d=d+z@.duration;}}return {{\"c\":r.count,\"o\":o,\"i\":i,\"a\":a,\"t\":t,\"d\":d}};"
     );
     let fetch_state = json!({
         "next": state,
@@ -1254,7 +1251,7 @@ fn start_browse(tab: &str, uid: i64, page: u32, caps: Caps, mode: PlaybackMode, 
         "library-tracks" => {
             if page == 0 && caps.queue_ids && mode != PlaybackMode::Auto {
                 let code = format!(
-                    "var first=API.audio.get({{\"owner_id\":{uid},\"offset\":0,\"count\":{PAGE_SIZE}}});var r=API.audio.get({{\"owner_id\":{uid},\"offset\":0,\"count\":500}});var x=r.items;var o=x@.owner_id;var i=x@.id;var a=x@.artist;var t=x@.title;var d=x@.duration;if(r.count>500&&r.count<=1000){{var r2=API.audio.get({{\"owner_id\":{uid},\"offset\":500,\"count\":500}});var y=r2.items;o=o+y@.owner_id;i=i+y@.id;a=a+y@.artist;t=t+y@.title;d=d+y@.duration;}}return {{\"first\":first,\"c\":r.count,\"o\":o,\"i\":i,\"a\":a,\"t\":t,\"d\":d}};"
+                    "var first=API.audio.get({{\"owner_id\":{uid},\"offset\":0,\"count\":{PAGE_SIZE}}});var r=API.audio.get({{\"owner_id\":{uid},\"offset\":0,\"count\":500}});var x=r.items;var o=x@.owner_id;var i=x@.id;var a=x@.artist;var t=x@.title;var d=x@.duration;if(r.count>500){{var r2=API.audio.get({{\"owner_id\":{uid},\"offset\":500,\"count\":500}});var y=r2.items;o=o+y@.owner_id;i=i+y@.id;a=a+y@.artist;t=t+y@.title;d=d+y@.duration;}}if(r.count>1000){{var r3=API.audio.get({{\"owner_id\":{uid},\"offset\":1000,\"count\":500}});var z=r3.items;o=o+z@.owner_id;i=i+z@.id;a=a+z@.artist;t=t+z@.title;d=d+z@.duration;}}return {{\"first\":first,\"c\":r.count,\"o\":o,\"i\":i,\"a\":a,\"t\":t,\"d\":d}};"
                 );
                 let st = json!({
                     "uid": uid, "page": page, "all_liked": true, "caps": caps_json(caps),
