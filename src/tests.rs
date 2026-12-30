@@ -1408,7 +1408,13 @@ fn check_probe_uses_execute_and_handles_both_ok_and_error() {
         params: json!({"state": diag_next["$call"]["state"], "result": {"value": "explore=ok"}}),
     })
     .unwrap();
-    let final_msg = cat_done["message"].as_str().unwrap();
+    let off_done = handle(Request {
+        method: "resume".into(),
+        params: json!({"state": cat_done["$call"]["state"], "result": {"value": "ok:exec:334765553"}}),
+    })
+    .unwrap();
+    let final_msg = off_done["message"].as_str().unwrap();
+    assert!(final_msg.contains("[off: ok:exec:334765553]"));
     let shown: String = final_msg.chars().filter(|c| !c.is_control()).take(180).collect();
     assert!(
         shown.contains("err_probe_call=NetworkCode(\"audio_range_invalid\") track=-173135991:456240537 host=psv4.vkuseraudio.ru"),
