@@ -259,6 +259,17 @@ fn interface_call(v: &Value) -> Reply {
     if !params.is_object() {
         return Err("Expected params object.".into());
     }
+    if (iface, method) == ("honeyamp.offline", "access") {
+        let next = json!({
+            "op": "after_status",
+            "source_op": "offline_access",
+            "params": params,
+            "sequential": true,
+            "grid_tracks": false,
+            "lang": lang_code(default_lang())
+        });
+        return Ok(secrets_status_call(next));
+    }
     let op = match (iface, method) {
         ("honeyamp.music-source", "describe") => "describe",
         ("honeyamp.music-source", "browse") => "browse",
@@ -270,7 +281,6 @@ fn interface_call(v: &Value) -> Reply {
         ("honeyamp.playback", "metadata") => "metadata",
         ("honeyamp.radio", "start") => "radio_start",
         ("honeyamp.radio", "next") => "radio",
-        ("honeyamp.offline", "access") => "offline_access",
         _ => return Err("Unknown interface or method.".into()),
     };
     Ok(json!({
@@ -449,7 +459,11 @@ fn resume(v: &Value) -> Reply {
         if offline::is_offline_state(state)
             && matches!(vk_err, VkError::NotSignedIn | VkError::AuthExpired | VkError::AccessDenied)
         {
-            return Ok(offline::signed_out());
+            return Ok(offline::save_diag_and_reply(
+                format!("deny:host:{}", diag_err_code(&vk_err)),
+                offline::signed_out(),
+                lang,
+            ));
         }
         return Err(vk_err.message(lang));
     }
@@ -494,6 +508,22 @@ fn resume(v: &Value) -> Reply {
                 Some(c) => format!("{base}\n[cat: {c}]"),
                 None => base.to_owned(),
             };
+            Ok(json!({
+                "$call": {
+                    "method": "storage.get",
+                    "on_error": true,
+                    "params": {"area": "cache", "key": offline::OFFLINE_DIAG_KEY},
+                    "state": {"op": "check_off_diag", "message": msg, "lang": lang_code(lang)}
+                }
+            }))
+        }
+        "check_off_diag" => {
+            let base = state["message"].as_str().unwrap_or_default();
+            let off = if v["error"].is_null() { v["result"]["value"].as_str() } else { None };
+            let msg = match off.filter(|s| !s.is_empty()) {
+                Some(o) => format!("{base}\n[off: {o}]"),
+                None => base.to_owned(),
+            };
             Ok(json!({"message": msg}))
         }
         "after_settings" => after_settings(&state["source_op"], &state["params"], &v["result"]),
@@ -524,7 +554,11 @@ fn resume(v: &Value) -> Reply {
                                 | VkError::NetworkStatus(401 | 403 | 404 | 410)
                         )
                     {
-                        return Ok(offline::signed_out());
+                        return Ok(offline::save_diag_and_reply(
+                            format!("deny:exch:{}", diag_err_code(&e)),
+                            offline::signed_out(),
+                            lang,
+                        ));
                     }
                     return Err(e.message(lang));
                 }
@@ -819,6 +853,8 @@ fn resume(v: &Value) -> Reply {
         "radio_fallback_mine" => resume_radio_mine(state, v, lang),
         "radio_fallback_seed" => resume_radio_seed(state, v, lang),
         "offline_access_done" => offline::resume(state, v, lang),
+        "offline_access_user" => offline::resume_user(state, v, lang),
+        "offline_access_time" => offline::resume_time(state, v, lang),
         "after_cat_diag_reply" => Ok(state["reply"].clone()),
         "after_cat_diag_home_fallback" => start_home_classic_fallback(state, lang),
         "after_cat_diag_explore_fallback" => start_explore_classic_fallback(state, lang),
@@ -851,7 +887,7 @@ fn after_status(state: &Value, v: &Value, lang: Lang) -> Reply {
     let result = &v["result"];
     if result["signed_in"] != true {
         if offline::is_offline_state(state) {
-            return Ok(offline::signed_out());
+            return Ok(offline::save_diag_and_reply("deny:unsigned".into(), offline::signed_out(), lang));
         }
         return Err(VkError::NotSignedIn.message(lang));
     }
@@ -865,7 +901,7 @@ fn after_status(state: &Value, v: &Value, lang: Lang) -> Reply {
     }
     if cookie_keys.is_empty() {
         if offline::is_offline_state(state) {
-            return Ok(offline::signed_out());
+            return Ok(offline::save_diag_and_reply("deny:no_cookies".into(), offline::signed_out(), lang));
         }
         return Err(VkError::NotSignedIn.message(lang));
     }

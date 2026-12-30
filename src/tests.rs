@@ -12,7 +12,7 @@ fn manifest_validates_against_honeyamp_050() {
     let raw = include_bytes!("../plugin.json");
     let manifest = Manifest::parse(raw).expect("plugin.json must validate against honeyamp dev 65d95af0");
     assert_eq!(manifest.id, "dejid9.vk-music");
-    assert_eq!(manifest.version.to_string(), "0.7.0");
+    assert_eq!(manifest.version.to_string(), "0.7.1");
     assert!(
         manifest
             .description
@@ -1732,19 +1732,23 @@ fn cold_home_and_friend_picks_match_liked_hearts_across_artist_and_subtitle_vari
 fn offline_access_grants_revokes_and_preserves_on_transient_errors() {
     use honeyamp_plugin_sdk::offline::Access;
 
-    // 1. Routing `honeyamp.offline.access` checks settings first.
+    // 1. Routing `honeyamp.offline.access` skips settings.get and calls secrets.status directly.
     let req = interface_call(&json!({"interface": "honeyamp.offline", "method": "access", "params": {}}))
         .expect("route offline access");
+    assert_eq!(req["$call"]["method"], "secrets.status");
     assert_eq!(req["$call"]["state"]["source_op"], "offline_access");
 
-    // 2. Signed-out status returns explicit denial instead of an error.
+    // 2. Signed-out status saves non-secret diag and emits explicit denial instead of an error.
     let deny = after_status(
         &json!({"source_op": "offline_access"}),
         &json!({"result": {"signed_in": false, "keys": []}}),
         Lang::Ru,
     )
     .expect("unsigned offline access denies cleanly");
-    let parsed_deny = Access::parse(deny.clone()).expect("signed-out reply parses");
+    assert_eq!(deny["$call"]["method"], "storage.set");
+    assert_eq!(deny["$call"]["params"]["key"], offline::OFFLINE_DIAG_KEY);
+    assert_eq!(deny["$call"]["params"]["value"], "deny:unsigned");
+    let parsed_deny = Access::parse(deny["$call"]["state"]["reply"].clone()).expect("signed-out reply parses");
     assert_eq!(parsed_deny.account, "signed-out");
     assert!(!parsed_deny.cache && !parsed_deny.pin && !parsed_deny.retain_on_logout);
     assert_eq!(parsed_deny.expires, 0);
@@ -1754,7 +1758,7 @@ fn offline_access_grants_revokes_and_preserves_on_transient_errors() {
     assert_eq!(call["$call"]["params"]["method"], "POST");
     assert!(call["$call"]["params"]["path"].as_str().unwrap_or_default().contains("/method/execute?"));
 
-    // 4. Valid response grants cache + pin without retain_on_logout for 7 days past server time.
+    // 4. Valid response saves ok diag and grants cache + pin without retain_on_logout for 7 days.
     let now = 1_798_647_000u64;
     let body = json!({"response": {"u": [{"id": 334765553}], "t": now}}).to_string();
     let ok_reply = offline::resume(
@@ -1763,7 +1767,8 @@ fn offline_access_grants_revokes_and_preserves_on_transient_errors() {
         Lang::Ru,
     )
     .expect("grant reply");
-    let parsed = Access::parse(ok_reply).expect("grant parses");
+    assert_eq!(ok_reply["$call"]["params"]["value"], "ok:exec:334765553");
+    let parsed = Access::parse(ok_reply["$call"]["state"]["reply"].clone()).expect("grant parses");
     assert_eq!(parsed.account, "334765553");
     assert_eq!(parsed.expires, now + 7 * 24 * 3600);
     assert!(parsed.cache && parsed.pin && !parsed.retain_on_logout);
@@ -1791,17 +1796,47 @@ fn offline_access_grants_revokes_and_preserves_on_transient_errors() {
         Lang::Ru,
     )
     .expect("revoke after failed refresh");
-    assert_eq!(Access::parse(revoked).unwrap().expires, 0);
+    assert_eq!(Access::parse(revoked["$call"]["state"]["reply"].clone()).unwrap().expires, 0);
 
-    // 6. Transient HTTP 503 returns Err so honeyamp keeps any previous grant until expiry.
-    let err = offline::resume(
+    // 6. If `execute` omits `t` or fails transiently, fall back to plain `users.get` + `utils.getServerTime`.
+    let no_t_body = json!({"response": {"u": [{"id": 334765553}], "t": null}}).to_string();
+    let fb_user = offline::resume(
         &json!({"source_op": "offline_access", "cookie_keys": ["remixsid"], "refreshed": false}),
+        &json!({"result": {"status": 200, "text": no_t_body}}),
+        Lang::Ru,
+    )
+    .expect("fallback to users.get");
+    assert_eq!(fb_user["$call"]["state"]["op"], "offline_access_user");
+    assert_eq!(fb_user["$call"]["state"]["exec_tag"], "exec=no_t");
+
+    let fb_time = offline::resume_user(
+        &json!({"source_op": "offline_access", "exec_tag": "exec=no_t", "cookie_keys": ["remixsid"]}),
+        &json!({"result": {"status": 200, "text": json!({"response": [{"id": 334765553}]}).to_string()}}),
+        Lang::Ru,
+    )
+    .expect("fallback to utils.getServerTime");
+    assert_eq!(fb_time["$call"]["state"]["op"], "offline_access_time");
+
+    let fb_ok = offline::resume_time(
+        &json!({"source_op": "offline_access", "uid": 334765553, "exec_tag": "exec=no_t", "cookie_keys": ["remixsid"]}),
+        &json!({"result": {"status": 200, "text": json!({"response": now.to_string()}).to_string()}}),
+        Lang::Ru,
+    )
+    .expect("plain grant reply");
+    assert_eq!(fb_ok["$call"]["params"]["value"], "ok:plain:334765553|exec=no_t");
+    assert_eq!(Access::parse(fb_ok["$call"]["state"]["reply"].clone()).unwrap().expires, now + 7 * 24 * 3600);
+
+    // 7. Transient HTTP 503 on fallback emits error so honeyamp keeps any previous grant until expiry.
+    let err = offline::resume_user(
+        &json!({"source_op": "offline_access", "exec_tag": "exec=http_503", "cookie_keys": ["remixsid"]}),
         &json!({"result": {"status": 503, "text": ""}}),
         Lang::Ru,
-    );
-    assert!(err.is_err());
+    )
+    .expect("emit_err call");
+    assert_eq!(err["$call"]["state"]["op"], "emit_err");
+    assert_eq!(err["$call"]["params"]["value"], "err:user:http_503|exec=http_503");
 
-    // 7. Reject unknown params.
+    // 8. Reject unknown params.
     assert!(offline::request(&json!({"extra": 1}), json!(["remixsid"]), Lang::Ru).is_err());
 }
 
