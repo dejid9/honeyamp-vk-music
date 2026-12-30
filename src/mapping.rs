@@ -680,81 +680,230 @@ pub fn is_playable_track(track: &Value) -> bool {
     track["is_licensed"].as_bool() == Some(true) || resolve_audio_url(track).is_some()
 }
 
-/// Stable 64-bit FNV-1a fingerprint of `(artist, title, duration_s)` to match tracks
-/// that VK cloned under a new `(my_uid, new_id)` when added to My Music.
-fn fnv1a_fingerprint(artist: &str, title: &str, duration: u64) -> Option<String> {
-    if title.is_empty() || artist.is_empty() || duration == 0 {
-        return None;
-    }
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for part in [artist.as_bytes(), b"\x1f", title.as_bytes(), b"\x1f", duration.to_string().as_bytes()] {
-        for &b in part {
-            hash ^= u64::from(b);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
-    }
-    Some(format!("{hash:016x}"))
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+#[inline]
+fn fnv_byte(hash: &mut u64, b: u8) {
+    *hash ^= u64::from(b);
+    *hash = hash.wrapping_mul(FNV_PRIME);
 }
 
-fn norm_fp_part(raw: &str, drop_parens: bool) -> String {
-    let mut base = String::with_capacity(raw.len());
-    let mut depth = 0usize;
-    for ch in raw.chars() {
-        match ch {
-            '(' | '[' if drop_parens => depth += 1,
-            ')' | ']' if drop_parens && depth > 0 => depth -= 1,
-            _ if depth > 0 => base.push(' '),
-            _ => base.push(ch),
+#[inline]
+fn fnv_u64(hash: &mut u64, mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
         }
     }
-    let mut out = String::with_capacity(base.len());
-    let mut prev_space = true;
-    for ch in base.chars().flat_map(char::to_lowercase) {
+    for &b in &buf[i..] {
+        fnv_byte(hash, b);
+    }
+}
+
+fn fnv_lower_trimmed(hash: &mut u64, s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut wrote = false;
+    let mut prev_space = false;
+    let mut buf = [0u8; 4];
+    for ch in trimmed.chars().flat_map(char::to_lowercase) {
+        if ch.is_whitespace() {
+            if wrote && !prev_space {
+                prev_space = true;
+            }
+        } else {
+            if prev_space {
+                fnv_byte(hash, b' ');
+                prev_space = false;
+            }
+            for &b in ch.encode_utf8(&mut buf).as_bytes() {
+                fnv_byte(hash, b);
+            }
+            wrote = true;
+        }
+    }
+    wrote
+}
+
+fn is_version_word(seg: &str) -> bool {
+    let mut low = String::with_capacity(seg.len());
+    for ch in seg.chars().flat_map(char::to_lowercase) {
         if ch.is_alphanumeric() {
-            out.push(ch);
-            prev_space = false;
-        } else if !prev_space {
-            out.push(' ');
+            low.push(ch);
+        } else if !low.ends_with(' ') && !low.is_empty() {
+            low.push(' ');
+        }
+    }
+    let t = low.trim();
+    ["remix", "rmx", "live", "acoustic", "instrumental", "slowed", "sped up", "nightcore", "cover", "demo", "vip", "edit", "reverb", "ремикс", "лайв", "акустика", "инструментал", "кавер", "демо"]
+        .iter()
+        .any(|w| t.contains(w))
+}
+
+fn fnv_push_alnum_char(h: &mut u64, ch: char, chars_hashed: &mut usize, prev_space: &mut bool) {
+    let mut buf = [0u8; 4];
+    for lc in ch.to_lowercase() {
+        if *chars_hashed > 0 && *prev_space {
+            fnv_byte(h, b' ');
+        }
+        for &b in lc.encode_utf8(&mut buf).as_bytes() {
+            fnv_byte(h, b);
+        }
+        *chars_hashed += 1;
+        *prev_space = false;
+    }
+}
+
+/// Stream a normalized title (dropping `(feat. ...)` / `[official audio]` noise
+/// while preserving version markers like `(Remix)` / `(Live)`) directly into FNV-1a.
+/// Returns the number of alphanumeric characters hashed.
+fn fnv_norm_title(hash: &mut u64, raw: &str) -> usize {
+    let mut chars_hashed = 0usize;
+    let mut prev_space = true;
+    let mut depth = 0usize;
+    let mut seg = String::new();
+    for ch in raw.chars() {
+        match ch {
+            '(' | '[' => {
+                if depth == 0 {
+                    seg.clear();
+                }
+                depth += 1;
+            }
+            ')' | ']' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 && is_version_word(&seg) {
+                    for sc in seg.chars() {
+                        if sc.is_alphanumeric() {
+                            fnv_push_alnum_char(hash, sc, &mut chars_hashed, &mut prev_space);
+                        } else if !prev_space && chars_hashed > 0 {
+                            prev_space = true;
+                        }
+                    }
+                }
+            }
+            _ if depth > 0 => seg.push(ch),
+            _ if ch.is_alphanumeric() => fnv_push_alnum_char(hash, ch, &mut chars_hashed, &mut prev_space),
+            _ if !prev_space && chars_hashed > 0 => prev_space = true,
+            _ => {}
+        }
+    }
+    chars_hashed
+}
+
+/// Stream only the primary artist (stopping before `,`, `;`, `&`, `feat`, `ft`, `featuring`, `prod`)
+/// directly into FNV-1a without allocating. Returns alphanumeric characters hashed.
+fn fnv_norm_primary_artist(hash: &mut u64, raw: &str) -> usize {
+    let mut chars_hashed = 0usize;
+    let mut prev_space = true;
+    let mut word = String::with_capacity(24);
+    let mut buf = [0u8; 4];
+    let flush = |w: &mut String, h: &mut u64, hashed: &mut usize, psp: &mut bool| -> bool {
+        if w.is_empty() {
+            return false;
+        }
+        if *hashed > 0 && matches!(w.as_str(), "feat" | "ft" | "featuring" | "prod" | "vs") {
+            w.clear();
+            return true;
+        }
+        if *hashed > 0 && *psp {
+            fnv_byte(h, b' ');
+        }
+        for &b in w.as_bytes() {
+            fnv_byte(h, b);
+        }
+        *hashed += w.chars().count();
+        *psp = false;
+        w.clear();
+        false
+    };
+    for ch in raw.chars() {
+        if matches!(ch, ',' | ';' | '&') && (chars_hashed > 0 || !word.is_empty()) {
+            flush(&mut word, hash, &mut chars_hashed, &mut prev_space);
+            break;
+        }
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                let s = lc.encode_utf8(&mut buf);
+                word.push_str(s);
+            }
+        } else if !word.is_empty() {
+            if flush(&mut word, hash, &mut chars_hashed, &mut prev_space) {
+                break;
+            }
             prev_space = true;
         }
     }
-    let trimmed = out.trim();
-    if let Some((idx, _)) = trimmed
-        .match_indices(' ')
-        .find(|(i, _)| {
-            let rest = &trimmed[*i + 1..];
-            rest.starts_with("feat ") || rest.starts_with("ft ") || rest.starts_with("featuring ")
-        })
-    {
-        trimmed[..idx].trim().to_owned()
-    } else {
-        trimmed.to_owned()
+    let _ = flush(&mut word, hash, &mut chars_hashed, &mut prev_space);
+    chars_hashed
+}
+
+/// Stable 64-bit FNV-1a hash of raw `(artist, title, duration_s)` without
+/// `main_artists`, `featured_artists`, or `subtitle`. Matches VKScript `@.` verbatim.
+pub fn track_plain_fp_u64(artist: &str, title: &str, duration: u64) -> Option<u64> {
+    if duration == 0 {
+        return None;
     }
+    let mut h = FNV_OFFSET;
+    if !fnv_lower_trimmed(&mut h, artist) {
+        return None;
+    }
+    fnv_byte(&mut h, 0x1f);
+    if !fnv_lower_trimmed(&mut h, title) {
+        return None;
+    }
+    fnv_byte(&mut h, 0x1f);
+    fnv_u64(&mut h, duration);
+    Some(h)
+}
+
+/// Normalized 64-bit FNV-1a hash using primary artist (before `,`/`&`/`feat.`)
+/// and normalized title (keeping version markers like Remix/Live) with `duration`.
+/// Distinguishes domain by mixing a separate tag byte so it never collides with plain hashes.
+pub fn track_norm_fp_u64(artist: &str, title: &str, duration: u64) -> Option<(u64, bool)> {
+    if duration == 0 {
+        return None;
+    }
+    let mut h = FNV_OFFSET;
+    fnv_byte(&mut h, 0x02);
+    let a_len = fnv_norm_primary_artist(&mut h, artist);
+    if a_len == 0 {
+        return None;
+    }
+    fnv_byte(&mut h, 0x1f);
+    let t_len = fnv_norm_title(&mut h, title);
+    if t_len == 0 {
+        return None;
+    }
+    fnv_byte(&mut h, 0x1f);
+    fnv_u64(&mut h, duration);
+    Some((h, a_len >= 3 && t_len >= 3))
 }
 
 pub fn track_fingerprint(track: &Value) -> Option<String> {
-    let title = track_title(track).to_lowercase();
-    let artist = artist_names(track).to_lowercase();
+    let title = track_title(track);
+    let artist = artist_names(track);
     let duration = track["duration"].as_u64().filter(|n| *n > 0)?;
-    fnv1a_fingerprint(&artist, &title, duration)
+    track_plain_fp_u64(&artist, &title, duration).map(|h| format!("{h:016x}"))
 }
 
-/// Fingerprint using raw `artist` and `title` without `main_artists`,
-/// `featured_artists`, or `subtitle` — matches VKScript `@.` projection verbatim.
-pub fn track_plain_fingerprint(track: &Value) -> Option<String> {
-    let title = clean(track["title"].as_str().unwrap_or_default()).to_lowercase();
-    let artist = clean(track["artist"].as_str().unwrap_or_default()).to_lowercase();
+pub fn track_full_fp_u64(track: &Value) -> Option<u64> {
     let duration = track["duration"].as_u64().filter(|n| *n > 0)?;
-    fnv1a_fingerprint(&artist, &title, duration)
-}
-
-/// Normalized fingerprint ignoring punctuation, `(feat. ...)` suffixes, and
-/// `feat.`/`ft.` tails while keeping exact track duration in seconds.
-pub fn track_norm_fingerprint(track: &Value) -> Option<String> {
-    let title = norm_fp_part(&clean(track["title"].as_str().unwrap_or_default()), true);
-    let artist = norm_fp_part(&clean(track["artist"].as_str().unwrap_or_default()), true);
-    let duration = track["duration"].as_u64().filter(|n| *n > 0)?;
-    fnv1a_fingerprint(&artist, &title, duration)
+    let has_extra = track["main_artists"].as_array().is_some_and(|a| !a.is_empty())
+        || track["featured_artists"].as_array().is_some_and(|a| !a.is_empty())
+        || track["subtitle"].as_str().is_some_and(|s| !s.trim().is_empty());
+    if !has_extra {
+        return None;
+    }
+    track_plain_fp_u64(&artist_names(track), &track_title(track), duration)
 }
 
 #[derive(Clone, Copy, Debug)]

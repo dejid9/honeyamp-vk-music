@@ -20,7 +20,7 @@ use locale::Lang;
 use mapping::{
     AlbumOverride, Caps, HostAllowlist, LinkTarget, VkPlaylistId, VkTrackId, artist_item, clean, is_playable_track,
     like_actions, parse_link_or_id, playlist_item, resolve_audio_url, stream_metadata, strip_stream_details,
-    track_fingerprint, track_item_inner, track_norm_fingerprint, track_plain_fingerprint, url_host, valid_artist_id,
+    track_full_fp_u64, track_item_inner, track_norm_fp_u64, track_plain_fp_u64, url_host, valid_artist_id,
     valid_catalog_cursor, valid_catalog_id, valid_mix_id,
 };
 use serde_json::json;
@@ -38,7 +38,7 @@ const MAX_PLAYLIST_ITEMS: u32 = 100;
 const RADIO_FETCH_COUNT: u32 = 18;
 const RADIO_MAX_EMIT: usize = 20;
 const UID_CACHE_KEY: &str = "vk_uid";
-const MY_TRACKS_CACHE_KEY: &str = "my_tracks_v2";
+const MY_TRACKS_CACHE_KEY: &str = "my_tracks_v3";
 const PL_META_CACHE_KEY: &str = "pl_meta_cache";
 const PL_META_CACHE_MAX: usize = 32;
 const RESOLVE_DIAG_KEY: &str = "last_resolve_diag";
@@ -50,21 +50,30 @@ type Reply = Result<Value, String>;
 #[derive(Default)]
 struct MyLibrary {
     keys: HashSet<(i64, u64)>,
-    fps: HashSet<String>,
+    fps: HashSet<u64>,
 }
 
 impl MyLibrary {
+    /// Parse compact `v3` format (`{"k":"o:i,...","f":"hex,..."}`) using just 2 JSON nodes
+    /// to stay well inside honeyamp's byte-scaled Wasm fuel budget.
     fn from_cache_value(value: &Value) -> Option<Self> {
-        let keys_arr = value["keys"].as_array()?;
-        let mut keys = HashSet::with_capacity(keys_arr.len());
-        for pair in keys_arr {
-            keys.insert((pair[0].as_i64()?, pair[1].as_u64()?));
+        let keys_str = value["k"].as_str()?;
+        let fps_str = value["f"].as_str().unwrap_or_default();
+        let mut keys = HashSet::new();
+        if !keys_str.is_empty() {
+            for pair in keys_str.split(',') {
+                if let Some((o, i)) = pair.split_once(':')
+                    && let (Ok(owner), Ok(id)) = (o.parse::<i64>(), i.parse::<u64>())
+                {
+                    keys.insert((owner, id));
+                }
+            }
         }
         let mut fps = HashSet::new();
-        if let Some(arr) = value["fps"].as_array() {
-            for v in arr {
-                if let Some(s) = v.as_str() {
-                    fps.insert(s.to_owned());
+        if !fps_str.is_empty() {
+            for hex in fps_str.split(',') {
+                if let Ok(h) = u64::from_str_radix(hex, 16) {
+                    fps.insert(h);
                 }
             }
         }
@@ -72,20 +81,41 @@ impl MyLibrary {
     }
 
     fn to_cache_value(&self) -> Value {
-        let keys: Vec<Value> = self.keys.iter().map(|(o, i)| json!([o, i])).collect();
-        let fps: Vec<Value> = self.fps.iter().map(|f| json!(f)).collect();
-        json!({"keys": keys, "fps": fps})
+        use std::fmt::Write;
+        let mut k = String::with_capacity(self.keys.len() * 18);
+        for (idx, (o, i)) in self.keys.iter().enumerate() {
+            if idx > 0 {
+                k.push(',');
+            }
+            let _ = write!(&mut k, "{o}:{i}");
+        }
+        let mut f = String::with_capacity(self.fps.len() * 17);
+        for (idx, h) in self.fps.iter().enumerate() {
+            if idx > 0 {
+                f.push(',');
+            }
+            let _ = write!(&mut f, "{h:x}");
+        }
+        json!({"k": k, "f": f})
+    }
+
+    fn insert_raw_fields(&mut self, artist: &str, title: &str, duration: u64) {
+        if let Some(h) = track_plain_fp_u64(artist, title, duration) {
+            self.fps.insert(h);
+        }
+        if let Some((h, _)) = track_norm_fp_u64(artist, title, duration) {
+            self.fps.insert(h);
+        }
     }
 
     fn insert_fingerprints(&mut self, raw: &Value) {
-        if let Some(fp) = track_fingerprint(raw) {
-            self.fps.insert(fp);
+        if let Some(dur) = raw["duration"].as_u64().filter(|n| *n > 0) {
+            let artist = raw["artist"].as_str().unwrap_or_default();
+            let title = raw["title"].as_str().unwrap_or_default();
+            self.insert_raw_fields(artist, title, dur);
         }
-        if let Some(fp) = track_plain_fingerprint(raw) {
-            self.fps.insert(fp);
-        }
-        if let Some(fp) = track_norm_fingerprint(raw) {
-            self.fps.insert(fp);
+        if let Some(h) = track_full_fp_u64(raw) {
+            self.fps.insert(h);
         }
     }
 
@@ -122,6 +152,8 @@ impl MyLibrary {
         let artists = resp["a"].as_array().filter(|a| a.len() == owners.len());
         let titles = resp["t"].as_array().filter(|a| a.len() == owners.len());
         let durs = resp["d"].as_array().filter(|a| a.len() == owners.len());
+        self.keys.reserve(owners.len());
+        self.fps.reserve(owners.len() * 2);
         for idx in 0..owners.len() {
             if let (Some(o), Some(i)) = (owners[idx].as_i64(), ids[idx].as_u64()) {
                 self.keys.insert((o, i));
@@ -130,8 +162,7 @@ impl MyLibrary {
                 && let (Some(artist), Some(title), Some(dur)) =
                     (a_arr[idx].as_str(), t_arr[idx].as_str(), d_arr[idx].as_u64())
             {
-                let synth = json!({"artist": artist, "title": title, "duration": dur});
-                self.insert_fingerprints(&synth);
+                self.insert_raw_fields(artist, title, dur);
             }
         }
         true
@@ -143,9 +174,38 @@ impl MyLibrary {
         {
             return true;
         }
-        track_fingerprint(raw).is_some_and(|fp| self.fps.contains(&fp))
-            || track_plain_fingerprint(raw).is_some_and(|fp| self.fps.contains(&fp))
-            || track_norm_fingerprint(raw).is_some_and(|fp| self.fps.contains(&fp))
+        if let Some(h) = track_full_fp_u64(raw)
+            && self.fps.contains(&h)
+        {
+            return true;
+        }
+        let Some(dur) = raw["duration"].as_u64().filter(|n| *n > 0) else {
+            return false;
+        };
+        let artist = raw["artist"].as_str().unwrap_or_default();
+        let title = raw["title"].as_str().unwrap_or_default();
+        if let Some(h) = track_plain_fp_u64(artist, title, dur)
+            && self.fps.contains(&h)
+        {
+            return true;
+        }
+        // Probe exact duration first, then ±1s for UGC copies when artist & title are >= 3 chars.
+        if let Some((h, allow_fuzz)) = track_norm_fp_u64(artist, title, dur) {
+            if self.fps.contains(&h) {
+                return true;
+            }
+            if allow_fuzz {
+                for alt in [dur.saturating_sub(1), dur.saturating_add(1)] {
+                    if alt > 0
+                        && let Some((ah, _)) = track_norm_fp_u64(artist, title, alt)
+                        && self.fps.contains(&ah)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 }
 
@@ -913,11 +973,9 @@ fn dispatch_with_uid(state: &Value) -> Reply {
 }
 
 fn after_my_tracks_cache(state: &Value, v: &Value, lang: Lang) -> Reply {
-    if v["error"].is_null()
-        && let Some(lib) = MyLibrary::from_cache_value(&v["result"]["value"])
-    {
+    if v["error"].is_null() && v["result"]["value"]["k"].is_string() {
         let mut next = state.clone();
-        next["my_lib"] = lib.to_cache_value();
+        next["my_lib"] = v["result"]["value"].clone();
         return dispatch_after_cache(&next);
     }
     // Cache miss: fetch up to 1500 slim tracks in ONE `execute` call using VKScript `@.` slice projection
@@ -972,7 +1030,7 @@ fn after_my_tracks_exec(state: &Value, v: &Value, lang: Lang) -> Reply {
         "uid": uid,
         "fetch_page": 0,
         "max_pages": MY_TRACKS_MAX_PAGES,
-        "acc": {"keys": [], "fps": []},
+        "acc": {"k": "", "f": ""},
         "cookie_keys": state["cookie_keys"]
     });
     call_vk_with_retry(spec, "after_my_tracks_page", fetch_state, lang)

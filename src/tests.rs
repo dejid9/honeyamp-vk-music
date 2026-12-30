@@ -11,7 +11,7 @@ fn manifest_validates_against_honeyamp_050() {
     let raw = include_bytes!("../plugin.json");
     let manifest = Manifest::parse(raw).expect("plugin.json must validate against honeyamp 46df90b6");
     assert_eq!(manifest.id, "dejid9.vk-music");
-    assert_eq!(manifest.version.to_string(), "0.6.2");
+    assert_eq!(manifest.version.to_string(), "0.6.3");
     assert!(
         manifest
             .description
@@ -1260,7 +1260,7 @@ fn service_playlist_edits_add_remove_and_choices_validate_against_honeyamp_050()
         "caps": params,
         "sequential": true,
         "grid_tracks": "rows",
-        "my_lib": {"keys": [], "fps": []}
+        "my_lib": {"k": "", "f": ""}
     });
     let tracks_resp = json!({
         "count": 2,
@@ -1623,21 +1623,41 @@ fn cold_home_and_friend_picks_match_liked_hearts_across_artist_and_subtitle_vari
     });
     let warm_req = after_my_tracks_cache(&home_st, &json!({"result": {"value": null}}), Lang::Ru).unwrap();
     assert_eq!(warm_req["$call"]["state"]["op"], "after_my_tracks_exec");
-    assert_eq!(MY_TRACKS_CACHE_KEY, "my_tracks_v2");
+    assert_eq!(MY_TRACKS_CACHE_KEY, "my_tracks_v3");
     let code = warm_req["$call"]["params"]["form"]["code"].as_str().unwrap();
     assert!(code.contains("if(r.count>1000)"));
 
-    // 2. Compact execute cache matches friend copies in "Слушайте друг друга" even when
-    // catalog adds `main_artists`, `featured_artists`, `subtitle`, or `feat.` / punctuation differences.
+    // 2. Compact `v3` cache uses just 2 flat strings (`k`, `f`) and matches friend UGC copies
+    // even when co-artists are dropped and duration differs by ±1s (real Sunroof case on vk.ru),
+    // while keeping `(Remix)` distinct from the original.
     let mut lib = MyLibrary::default();
     lib.extend_from_compact_exec(&json!({
-        "c": 2,
-        "o": [334765553, 334765553],
-        "i": [101, 102],
-        "a": ["Ironmouse", "Artist A feat. Guest"],
-        "t": ["Sour Taste", "Night Drive (Remastered 2020)"],
-        "d": [207, 195]
+        "c": 3,
+        "o": [334765553, 334765553, 334765553],
+        "i": [101, 102, 103],
+        "a": ["Ironmouse", "Artist A feat. Guest", "Nicky Youre, dazy"],
+        "t": ["Sour Taste", "Night Drive (Remastered 2020)", "Sunroof"],
+        "d": [207, 195, 162]
     }));
+    let cache_val = lib.to_cache_value();
+    assert!(cache_val["k"].is_string() && cache_val["f"].is_string());
+    let roundtrip = MyLibrary::from_cache_value(&cache_val).unwrap();
+    assert!(roundtrip.contains_track(&json!({
+        "owner_id": 587064453,
+        "id": 456239933,
+        "artist": "Nicky Youre",
+        "title": "Sunroof",
+        "duration": 163,
+        "is_licensed": true
+    })));
+    assert!(!roundtrip.contains_track(&json!({
+        "owner_id": 587064453,
+        "id": 456239934,
+        "artist": "Nicky Youre",
+        "title": "Sunroof (Remix)",
+        "duration": 163,
+        "is_licensed": true
+    })));
     let friend_catalog = json!({
         "catalog": {
             "sections": [{
